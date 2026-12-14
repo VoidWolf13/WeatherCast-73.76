@@ -210,6 +210,7 @@ class Worker(QThread):
     done = Signal(str)
     fail = Signal(str)
     logline = Signal(str)
+    progress = Signal(str)      # короткая стадия/попытка для прогресс-бара
 
     def __init__(self, out_file, chain):
         super().__init__()
@@ -357,6 +358,7 @@ class Window(QWidget):
         self.worker = None
         self._fired_slot = None
         self._cancelling = False   # отмена уже обработана в cancel_run
+        self._progress_live = False  # принимать ли строки стадий от ядра
 
         self._build()
         self._apply_cfg()
@@ -1034,13 +1036,16 @@ class Window(QWidget):
         out = self.out_edit.text()
         self.log.clear()
         self._set_busy(True)
-        self.set_progress("work", None, "Синтез…")
+        self.set_progress("work", None, "Запуск…")
         self.append_log("Запуск: %s" % ", ".join(chain))
         self.worker = Worker(out, chain)
         self.worker.done.connect(self.on_done)
         self.worker.fail.connect(self.on_fail)
         self.worker.logline.connect(self.append_log)
+        self.worker.progress.connect(self.on_progress)
         weather.LOG_HOOK = self.worker.logline.emit
+        weather.PROGRESS_HOOK = self.worker.progress.emit
+        self._progress_live = True
         self.worker.start()
         return True
 
@@ -1061,6 +1066,8 @@ class Window(QWidget):
         # Кооперативно: флаг в weather, поток сам выйдет между этапами.
         # terminate() только как крайняя мера, если за 5 с не отозвался.
         self._cancelling = True
+        self._progress_live = False
+        weather.PROGRESS_HOOK = None
         weather.request_cancel()
         if not self.worker.wait(5000):
             self.append_log("Не отозвался за 5 с — жёсткое прерывание")
@@ -1081,6 +1088,15 @@ class Window(QWidget):
             self.bar.setRange(0, 100)
             self.bar.setValue(value)
         self.bar.setFormat(text)
+
+    def on_progress(self, text):
+        """Живая стадия от ядра: что именно сейчас происходит.
+
+        Это ответ на «крутит и крутит»: вместо бесконечного «Синтез…» в
+        прогрессе видно «Edge TTS: Дмитрий, попытка 2 из 6…», переход на
+        резерв и прочие этапы. Текст идёт из worker-потока сигналом."""
+        if self._progress_live and self.worker is not None:
+            self.bar.setFormat(text)
 
     def _set_busy(self, busy):
         """Переключить главную кнопку и статус-строку в режим работы/покоя.
@@ -1107,7 +1123,9 @@ class Window(QWidget):
 
     def on_done(self, path):
         self._set_busy(False)
+        self._progress_live = False
         weather.LOG_HOOK = None      # поток отработал — не держим ссылку на него
+        weather.PROGRESS_HOOK = None
         skipped = weather.LAST_RESULT.get("skipped") or []
         self.set_progress("warning" if skipped else "success", 100,
                           "Готово" if not skipped else "Готово (частично)")
@@ -1117,6 +1135,8 @@ class Window(QWidget):
 
     def on_fail(self, err):
         weather.LOG_HOOK = None
+        weather.PROGRESS_HOOK = None
+        self._progress_live = False
         if self._cancelling:
             # Прерывание уже записано в cancel_run: второй исход не пишем
             # и не переводим прогресс из «Прервано» в «Ошибка».

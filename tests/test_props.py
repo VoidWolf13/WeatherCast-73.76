@@ -119,6 +119,15 @@ def test_deg_range_word(lo, hi):
         "градус", "градуса", "градусов")
 
 
+def test_deg_range_agrees_with_last_number():
+    # Найдено на приёмочном прогоне: «от минус двух до минус одного градусов».
+    assert weather._deg_range(-2, -1) == "градуса"
+    assert weather._deg_range(13, 21) == "градуса"
+    assert weather._deg_range(13, 22) == "градусов"
+    assert weather._deg_range(13, 24) == "градусов"
+    assert weather._deg_range(-5, -5) == "градусов"
+
+
 @given(a=st.floats(0, 30, allow_nan=False), b=st.floats(0, 30, allow_nan=False))
 def test_wind_speed_is_speakable(a, b):
     s = weather._wind_speed(min(a, b), max(a, b))

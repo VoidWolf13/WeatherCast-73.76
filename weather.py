@@ -8,17 +8,17 @@ WeatherCast 73.76 — прогноз погоды для радиоэфира (�
 там и работает, никаких абсолютных путей и внешних конфигов.
 
 Правила проекта (см. docs/RULES.md):
-  • только локальный синтез речи, порядок выбора генератора:
-      1. Edge TTS (Microsoft)
-      2. gTTS (Google Translate)
-      3. Piper
+  • синтез речи, порядок выбора генератора:
+      1. Edge TTS (Microsoft) — приоритетный, его добиваем повторами;
+      2. gTTS (Google Translate) — резерв;
+      3. Piper — офлайн-резерв.
     Если предыдущий недоступен — берётся следующий.
   • надёжность: любой сбой одного движка не должен валить эфир;
   • после изменений пересобирать exe под Windows.
 
 Аудио (см. docs/RULES.md):
-  фон WEATHER_2023_IIII.wav + голос с задержкой 4 с, голос чуть громче фона,
-  результат — ПОГОДА.wav рядом со скриптом.
+  фон WEATHER_2023_IIII.wav (35 с) + голос с задержкой 4 с, голос чуть
+  громче фона, результат — ПОГОДА.wav рядом со скриптом.
 """
 
 import os
@@ -39,6 +39,11 @@ NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 # Хук для трансляции журнала в интерфейс (weather_gui.py подписывается сюда).
 LOG_HOOK = None
+
+# Хук обратной связи для прогресс-бара: что ядро делает прямо сейчас
+# (этап конвейера, попытка Edge TTS, переход к резерву). Отдельно от журнала:
+# в окно уходит короткая строка без времени, а в лог — подробности.
+PROGRESS_HOOK = None
 
 # Результат последнего синтеза: какой движок сработал и какие были пропущены.
 # Заполняет synthesize(); читает интерфейс (weather_gui.py) для статуса «N/N».
@@ -180,6 +185,17 @@ def log(msg):
     if LOG_HOOK is not None:
         try:
             LOG_HOOK(line)
+        except Exception:  # noqa
+            pass
+
+
+def progress(msg):
+    """Короткая строка для интерфейса: что происходит сейчас.
+
+    Не пишет в журнал и не роняет конвейер, если GUI уже закрыт."""
+    if PROGRESS_HOOK is not None:
+        try:
+            PROGRESS_HOOK(msg)
         except Exception:  # noqa
             pass
 
@@ -564,13 +580,21 @@ def _fetch_metno():
 
 
 def fetch_weather():
-    """Прогноз для Ростова. Сначала Open-Meteo, при полном отказе — met.no."""
+    """Прогноз для Ростова. Сначала Open-Meteo, при полном отказе — met.no.
+
+    В ответ добавляется поле source с РЕАЛЬНЫМ названием источника: его
+    произносит в эфире первый блок прогноза (см. build_text). Если источник
+    сменился на резервный, слушатель не должен слышать старое название."""
     try:
-        return _fetch_openmeteo()
+        data = _fetch_openmeteo()
+        data["source"] = "Open-Meteo"
+        return data
     except Exception as e:  # noqa
         om_err = str(e)
     try:
-        return _fetch_metno()
+        data = _fetch_metno()
+        data["source"] = "met.no"
+        return data
     except Exception as e:  # noqa
         raise RuntimeError("Погодные API недоступны — %s | %s" % (om_err, e))
 
@@ -604,12 +628,15 @@ def _deg(hi, ranged):
 
 
 def _deg_range(lo, hi):
-    """Слово «градус» после диапазона «от X до Y». Здесь всегда родительный
-    множественного — «от тринадцати до двадцати четырёх градусов»; для
-    одиночного значения (lo == hi) — по числу."""
+    """Слово «градус» после диапазона «от X до Y».
+
+    Согласуем с последним числом: «от тринадцати до двадцати одного градуса»,
+    но «от тринадцати до двадцати двух градусов». Для одиночного значения
+    (lo == hi) — по числу. Раньше всегда возвращалось «градусов», и в эфире
+    звучало «от минус двух до минус одного градусов»."""
     if int(round(lo)) == int(round(hi)):
         return plural(hi, "градус", "градуса", "градусов")
-    return "градусов"
+    return plural(hi, "градуса", "градусов", "градусов")
 
 
 def _wind_speed(wmin, wmax):
@@ -662,10 +689,18 @@ def build_text(data):
 
     # 1. Сейчас — только температура (ядро, не режется). Погоду в блоке
     #    «сейчас» не называем — по требованию эфира.
+    #    Реальный источник данных (Open-Meteo или резервный met.no) называем
+    #    в самом начале и с тем же приоритетом 0, чтобы фраза не вырезалась.
     t = cur.get("temperature_2m")
     if t is not None:
-        out.append((0, "%s сейчас %s %s." % (
-            CITY, _temp(t),
+        src = data.get("source")
+        if src:
+            lead = "По данным %s, " % src
+            city = CITY[:1].lower() + CITY[1:]
+        else:
+            lead, city = "", CITY
+        out.append((0, "%s%s сейчас %s %s." % (
+            lead, city, _temp(t),
             plural(t, "градус", "градуса", "градусов"))))
 
     # 2. Сегодня днём (9:00–19:00): температура+погода, ветер, давление, влажность
@@ -831,6 +866,12 @@ def _atempo(src, factor):
 # 1) Edge TTS — основной. Пустой ответ (NoAudioReceived) случается непостоянно,
 #    поэтому на каждую фразу несколько попыток и перебор голосов.
 EDGE_TRIES = 6
+# Синтез Edge TTS — приоритетный путь: его добиваем повторами, а не сдаёмся
+# после первого сбоя. Но одна попытка не должна висеть вечно, иначе в окне
+# навсегда останется «попытка 1 из 6»; по таймауту переходим к следующей.
+EDGE_TIMEOUT_S = 45
+EDGE_VOICE_LABELS = {"ru-RU-DmitryNeural": "Дмитрий",
+                     "ru-RU-SvetlanaNeural": "Светлана"}
 EDGE_VOICES = [VOICE, "ru-RU-SvetlanaNeural"]
 
 # Порядок и включённость синтезаторов задаёт интерфейс (weather_gui.py) или
@@ -854,9 +895,14 @@ def synth_edge(sentences, mp3):
 
     async def run():
         for v in dict.fromkeys(EDGE_VOICES):
+            label = EDGE_VOICE_LABELS.get(v, v)
             for k in range(EDGE_TRIES):
+                progress("Edge TTS: %s, попытка %d из %d…"
+                         % (label, k + 1, EDGE_TRIES))
                 try:
-                    await edge_tts.Communicate(text, v).save(mp3)
+                    await asyncio.wait_for(
+                        edge_tts.Communicate(text, v).save(mp3),
+                        timeout=EDGE_TIMEOUT_S)
                     if os.path.getsize(mp3) > 0:
                         log("[edge-tts] ок: голос %s, попытка %d, %.1f кБ"
                             % (v, k + 1, os.path.getsize(mp3) / 1024.0))
@@ -963,7 +1009,9 @@ def synthesize(sentences, chain=None):
         fn = registry.get(name)
         if not fn:
             continue
+        progress("Синтез речи: %s…" % name)
         if fn():
+            progress("Голос получен: %s" % name)
             if name != "Piper":
                 to_wav(mp3, wav)
             if name == "gTTS" and GTTS_ATEMPO > 1.001:
@@ -975,6 +1023,7 @@ def synthesize(sentences, chain=None):
                                 "total": len(chain)})
             return wav
         skipped.append(name)
+        progress("%s не сработал — пробую следующий…" % name)
     LAST_RESULT.clear()
     LAST_RESULT.update({"used": None, "skipped": list(skipped), "total": len(chain)})
     raise RuntimeError("Ни один синтезатор не сработал (%s)" % ", ".join(chain))
@@ -993,17 +1042,20 @@ def fit(pri_sents, target, chain=None):
     _check_cancel()
     full = [s for _, s in pri_sents]
     wav = synthesize(full, chain)
+    progress("Голос готов, подгоняю длительность…")
     dur = duration(wav)
     if dur and dur > target:
         words = sum(len(s.split()) for s in full)
         sel = trim(pri_sents, target * (words / dur))
         if len(sel) < len(full):
             log("[подгонка] фраз %d → %d (было %.1f с)" % (len(full), len(sel), dur))
+            progress("Текст длиннее эфирного окна — сокращаю и синтезирую заново…")
             wav, dur = synthesize(sel, chain), None
             dur = duration(wav)
     if dur and dur > target:
         atempo = min(dur / target, 1.15)          # не быстрее +15%
         if atempo > 1.001:
+            progress("Ускоряю голос до окна эфира…")
             out = os.path.join(os.path.dirname(wav), "voice_fit.wav")
             subprocess.run([FFMPEG, "-y", "-i", wav, "-filter:a", "atempo=%.4f" % atempo,
                             "-ar", "44100", "-ac", "2", out],
@@ -1021,6 +1073,7 @@ def mix(voice_wav, out_file=None):
     даунмикс: пишем только голос, лишь бы файл для эфира был."""
     _check_cancel()
     out_file = out_file or OUT_FILE
+    progress("Накладываю голос на фон…")
     log("[микс] фон=%s голос=%s → %s" % (BG_FILE, voice_wav, out_file))
     if not BG_FILE or not os.path.exists(BG_FILE):
         log("[микс] фон не найден — пишу только голос")
@@ -1069,10 +1122,13 @@ def run(out_file=None, chain=None):
     LAST_RESULT.clear()
     reset_cancel()
     log("%s v%s (%s), автор %s, для %s (%s)" % (APP_NAME, VERSION, STATUS, AUTHOR, STATION, STATION_URL))
-    log("[1/3] Open-Meteo…")
+    log("[1/3] Получаю прогноз…")
+    progress("Получаю прогноз погоды…")
     data = fetch_weather()
+    log("[источник] %s" % data.get("source", "неизвестен"))
     _check_cancel()
     log("[2/3] Текст…")
+    progress("Данные получены, формирую текст…")
     pri = build_text(data)
     _check_cancel()
     target = voice_budget()
@@ -1082,6 +1138,7 @@ def run(out_file=None, chain=None):
     log("--- %d сл., лимит голоса %.1f с ---"
         % (sum(len(s.split()) for _, s in pri), target))
     log("[3/3] Синтез и микс…")
+    progress("Текст готов, синтезирую голос…")
     voice = fit(pri, target, chain)
     # Сколько секунд занял голос из отведённого окна — файл фиксирован по
     # длительности фона, а вот заполнение окна меняется от текста к тексту.
