@@ -121,8 +121,10 @@ QSpinBox::up-arrow   { image: url("$ICON_UP"); width: 12px; height: 8px; }
 QSpinBox::down-arrow { image: url("$ICON_DOWN"); width: 12px; height: 8px; }
 QSpinBox::up-arrow:disabled, QSpinBox::down-arrow:disabled { image: none; }
 
-/* компактное поле громкости в строке синтезатора: без кнопок-стрелок */
-QSpinBox#volume { padding: 0 6px; font-weight: 600; }
+/* компактное поле громкости в строке синтезатора: узкие стрелки, чтобы
+   «100 %» целиком помещалось в 80 px и не приходилось раздувать строку */
+QSpinBox#volume { padding: 0 4px; padding-right: 20px; }
+QSpinBox#volume::up-button, QSpinBox#volume::down-button { width: 16px; }
 QComboBox QAbstractItemView {
     background: $BG_PANEL; border: 1px solid $BORDER; border-radius: 8px;
     padding: 4px; outline: none; selection-background-color: $BG_HOVER;

@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """Громкость голоса по синтезаторам.
 
-100 % — текущая громкость (базовая калибровка VOICE_VOLUME), 50–200 % —
-диапазон. Проверяем: дефолты, чтение конфига, множитель для сработавшего
-движка и страховочный лимитер в миксе.
+100 % — исходная громкость, которую отдаёт движок (без скрытых поправок),
+50–200 % — диапазон. Проверяем: дефолты, чтение конфига, множитель для
+сработавшего движка и страховочный лимитер в миксе.
 """
 import types
 
@@ -64,10 +64,10 @@ def test_apply_config_without_synth_resets_volumes():
 
 
 @pytest.mark.parametrize("used,expected", [
-    ("Edge TTS", 1.2),
-    ("gTTS", 0.96),
-    ("Piper", 1.68),
-    ("неизвестный", 1.2),
+    ("Edge TTS", 1.0),
+    ("gTTS", 0.8),
+    ("Piper", 1.4),
+    ("неизвестный", 1.0),
 ])
 def test_voice_gain_uses_engine_volume(used, expected):
     weather.SYNTH_VOLUME = {"Edge TTS": 100, "gTTS": 80, "Piper": 140}
@@ -77,13 +77,13 @@ def test_voice_gain_uses_engine_volume(used, expected):
 def test_voice_gain_reads_last_result():
     weather.SYNTH_VOLUME = {"Edge TTS": 150, "gTTS": 100, "Piper": 100}
     weather.LAST_RESULT["used"] = "Edge TTS"
-    assert weather.voice_gain() == pytest.approx(1.8)
+    assert weather.voice_gain() == pytest.approx(1.5)
 
 
 @pytest.mark.parametrize("used,percent,expected", [
-    ("Edge TTS", 150, "1.80"),
-    ("gTTS", 80, "0.96"),
-    ("Piper", 100, "1.20"),
+    ("Edge TTS", 150, "1.50"),
+    ("gTTS", 80, "0.80"),
+    ("Piper", 100, "1.00"),
 ])
 def test_mix_uses_engine_gain_and_limiter(monkeypatch, tmp_path, used, percent, expected):
     weather.SYNTH_VOLUME = {"Edge TTS": 100, "gTTS": 100, "Piper": 100}

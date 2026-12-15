@@ -30,8 +30,7 @@ from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QPushButton, QLabel, QLineEdit, QListWidget, QListWidgetItem,
     QComboBox, QCheckBox, QProgressBar, QFileDialog, QSpinBox,
-    QAbstractSpinBox, QGroupBox, QMessageBox, QTextEdit, QStyle, QFrame,
-    QSizePolicy,
+    QGroupBox, QMessageBox, QTextEdit, QStyle, QFrame, QSizePolicy,
 )
 
 # BASE — каталог для записи (config.json, ПОГОДА.wav): рядом с exe в сборке.
@@ -242,7 +241,7 @@ class SynthRow:
         self.check.setToolTip("Включить синтезатор в цепочку")
 
         self.label = QLabel(name)
-        self.label.setFixedWidth(96)
+        self.label.setFixedWidth(84)
 
         self.combo = QComboBox()
         for lab, val in options:
@@ -256,30 +255,39 @@ class SynthRow:
         if idx >= 0:
             self.combo.setCurrentIndex(idx)
         self.combo.setEnabled(len(options) > 1)   # выбор только если есть из чего
-        self.combo.setMinimumWidth(150)
+        self.combo.setMinimumWidth(118)
         self.combo.setFixedHeight(H)
 
         self.badge = QLabel(badge)
-        self.badge.setFixedWidth(56)
+        self.badge.setFixedWidth(50)
         if badge_color:
             self.badge.setStyleSheet("color: %s;" % badge_color)
 
-        # Громкость голоса этого синтезатора. Компактное поле без стрелок:
-        # рядом уже есть ▲▼ порядка, лишние кнопки засоряют строку.
+        # Громкость голоса этого синтезатора. Подпись обязательна: без неё
+        # поле «100 %» легко спутать с бейджем, а стрелки порядка — с
+        # регулировкой громкости. Стрелки ВНУТРИ поля меняют громкость,
+        # ▲▼ справа — только порядок цепочки.
+        self.volume_label = QLabel("Громк.")
+        self.volume_label.setFixedWidth(40)
+        lf = self.volume_label.font()
+        lf.setPointSize(8)
+        self.volume_label.setFont(lf)
+        self.volume_label.setStyleSheet("color: %s;" % style.color("TEXT_SECOND"))
+        self.volume_label.setToolTip("Громкость голоса этого синтезатора, %")
+
         self.volume = QSpinBox()
         self.volume.setObjectName("volume")
         self.volume.setRange(weather.VOLUME_MIN, weather.VOLUME_MAX)
         self.volume.setSingleStep(5)
         self.volume.setSuffix("%")
         self.volume.setAlignment(Qt.AlignCenter)
-        self.volume.setFixedSize(64, H)
+        self.volume.setFixedSize(80, H)
         self.volume.setKeyboardTracking(False)
-        self.volume.setButtonSymbols(QAbstractSpinBox.NoButtons)
         self.volume.setValue(weather.clamp_volume(volume))
         self.volume.setToolTip(
             "Громкость голоса этого синтезатора, 50–200 %.\n"
-            "100 % — как сейчас; больше — громче.\n"
-            "Действует, когда говорит именно этот движок.")
+            "100 % — исходная громкость движка; больше — громче.\n"
+            "Стрелки внутри поля — громкость; ▲▼ справа — порядок.")
 
         # ▲▼ — иконками: метрики глифов ▲/▼ разные, кнопки «плыли» по ширине
         sty = QApplication.style()
@@ -731,8 +739,9 @@ class Window(QWidget):
             self.syn_grid.addWidget(r.label, i, 1)
             self.syn_grid.addWidget(r.combo, i, 2)
             self.syn_grid.addWidget(r.badge, i, 3)
-            self.syn_grid.addWidget(r.volume, i, 4)
-            self.syn_grid.addWidget(r.order, i, 5)
+            self.syn_grid.addWidget(r.volume_label, i, 4)
+            self.syn_grid.addWidget(r.volume, i, 5)
+            self.syn_grid.addWidget(r.order, i, 6)
             r.up.setEnabled(i > 0)
             r.down.setEnabled(i < n - 1)
             r.label.setToolTip("Приоритет: %d" % (i + 1))
