@@ -66,7 +66,7 @@
 
 ```bash
 python3 -m pip install --user -r requirements-dev.txt
-python3 -m pytest tests -q          # 126 тестов, ~4 с
+python3 -m pytest tests -q          # 127 тестов, ~4 с
 ```
 
 Что покрыто:
@@ -83,6 +83,7 @@ python3 -m pytest tests -q          # 126 тестов, ~4 с
 | `test_feedback.py` | стадии и попытки Edge TTS, переход на резерв |
 | `test_volume.py` | громкость по синтезаторам, конфиг, множитель, лимитер |
 | `test_text.py` | согласование «градус» в ночном блоке |
+| `test_ui_status.py` | стадия синтеза видна в статусной строке |
 
 Журнал и `runstate.json` тесты уводят во временный каталог (`WEATHER_LOG_DIR`),
 поэтому боевой `weather.log` прогон не трогает.

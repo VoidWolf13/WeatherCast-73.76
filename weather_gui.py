@@ -878,6 +878,7 @@ class Window(QWidget):
         self.status_icon.setPixmap(
             lamp_pixmap(style.color(COLOR_KEY.get(kind, "NEUTRAL"))))
         self.status_text.setText(shown)
+        self.status_text.setToolTip("")
         self.status_text.setProperty("state", kind)
         repolish(self.status_text)
         self.status_icon.setVisible(True)
@@ -1130,6 +1131,10 @@ class Window(QWidget):
         резерв и прочие этапы. Текст идёт из worker-потока сигналом."""
         if self._progress_live and self.worker is not None:
             self.bar.setFormat(text)
+            # В неопределённом режиме QProgressBar не рисует format-текст,
+            # поэтому дублируем стадию в статусной строке — её видно всегда.
+            self.status_text.setText("Идёт запись · " + text)
+            self.status_text.setToolTip(text)
 
     def _set_busy(self, busy):
         """Переключить главную кнопку и статус-строку в режим работы/покоя.

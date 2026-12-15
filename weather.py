@@ -1071,7 +1071,7 @@ def fit(pri_sents, target, chain=None):
         sel = trim(pri_sents, target * (words / dur))
         if len(sel) < len(full):
             log("[подгонка] фраз %d → %d (было %.1f с)" % (len(full), len(sel), dur))
-            progress("Текст длиннее эфирного окна — сокращаю и синтезирую заново…")
+            progress("Сокращаю текст и синтезирую заново…")
             wav, dur = synthesize(sel, chain), None
             dur = duration(wav)
     if dur and dur > target:
