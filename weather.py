@@ -1871,13 +1871,26 @@ def cli(argv=None):
                          "и повтор того же слота будет заблокирован")
     args = ap.parse_args(argv)
 
-    if args.config is not None and not os.path.isfile(args.config):
-        msg = "Файл настроек не найден: %s" % args.config
-        if args.json:
-            print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False))
-        else:
-            print(msg, file=sys.stderr)
-        return 2
+    if args.config is not None:
+        if not os.path.isfile(args.config):
+            msg = "Файл настроек не найден: %s" % args.config
+            if args.json:
+                print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False))
+            else:
+                print(msg, file=sys.stderr)
+            return 2
+        try:
+            with open(args.config, encoding="utf-8-sig") as fh:
+                raw_cfg = json.load(fh)
+            if not isinstance(raw_cfg, dict):
+                raise ValueError("ожидался JSON-объект")
+        except Exception as e:  # noqa
+            msg = "Не удалось прочитать настройки %s: %s" % (args.config, e)
+            if args.json:
+                print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False))
+            else:
+                print(msg, file=sys.stderr)
+            return 2
 
     # Сначала config, затем CLI-overrides: иначе --voice/--piper-model
     # перетирались значениями из config.json.

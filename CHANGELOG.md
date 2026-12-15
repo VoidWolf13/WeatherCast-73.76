@@ -72,7 +72,7 @@
 - Новые регрессии: `test_ui_safety.py` (закрытие/отмена/битый config/fallback),
   runstate-гонки и типы, CLI-переопределения, таймауты, конвертация,
   чистка temp, текст/числа/даты, BOM.
-- `python3 -m pytest tests -q` — **179 passed**, 1 deselected.
+- `python3 -m pytest tests -q` — **180 passed**, 1 deselected.
 - `python3 -m pytest tests -m fuzz -q` — 1 passed.
 - Ручные проверки: gTTS-прогон 35,00 с / 6 174 078 байт; уровни 100 % = −23,0 dB,
   200 % = −17,0 dB; фон до/после голоса −36,2 dB / −36,2 dB; stress runstate:

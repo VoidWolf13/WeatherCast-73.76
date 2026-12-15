@@ -268,3 +268,10 @@ def test_failed_run_is_logged(cli_env, monkeypatch, tmp_path):
     assert weather.cli(["--run"]) == 1
     text = (tmp_path / "weather.log").read_text(encoding="utf-8")
     assert "[ошибка] сеть легла" in text
+
+
+def test_explicit_broken_config_is_error(cli_env, tmp_path):
+    cfg = tmp_path / "broken.json"
+    cfg.write_text("{не json", encoding="utf-8")
+    assert weather.cli(["--run", "--config", str(cfg)]) == 2
+    assert cli_env == []
