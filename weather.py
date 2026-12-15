@@ -880,6 +880,25 @@ EDGE_VOICES = [VOICE, "ru-RU-SvetlanaNeural"]
 SYNTH_CHAIN = ["Edge TTS", "gTTS", "Piper"]
 PIPER_MODEL = None
 
+# Громкость голоса задаётся в процентах ОТ ТЕКУЩЕЙ КАЛИБРОВКИ (VOICE_VOLUME):
+# 100 % — как было до появления регуляторов, 50..200 — допустимый диапазон.
+# У каждого синтезатора своя настройка, потому что движки отдают разный уровень.
+VOLUME_MIN = 50
+VOLUME_MAX = 200
+DEFAULT_SYNTH_VOLUME = {"Edge TTS": 100, "gTTS": 100, "Piper": 100}
+SYNTH_VOLUME = dict(DEFAULT_SYNTH_VOLUME)
+
+
+def clamp_volume(value, default=100):
+    """Значение из config.json/интерфейса → целые проценты 50..200.
+
+    Некорректное значение не роняет конфиг и не ломает эфир — берём default."""
+    try:
+        n = int(round(float(value)))
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return max(VOLUME_MIN, min(VOLUME_MAX, n))
+
 
 def synth_edge(sentences, mp3):
     """Edge TTS: отправляем ВЕСЬ текст одной фразой — один запрос вместо N.
@@ -1066,6 +1085,16 @@ def fit(pri_sents, target, chain=None):
     return wav
 
 
+def voice_gain(engine=None):
+    """Итоговая громкость голоса: базовая калибровка × процент движка.
+
+    engine — имя сработавшего синтезатора; без него берётся LAST_RESULT.
+    Неизвестный движок/отсутствующая настройка = 100 %."""
+    if engine is None:
+        engine = LAST_RESULT.get("used")
+    return VOICE_VOLUME * clamp_volume(SYNTH_VOLUME.get(engine, 100)) / 100.0
+
+
 def mix(voice_wav, out_file=None):
     """Фон + голос с задержкой; голос чуть громче фона → ПОГОДА.wav.
     Диагностика: ffmpeg запускается с захватом stderr — иначе сбой микса
@@ -1075,14 +1104,21 @@ def mix(voice_wav, out_file=None):
     out_file = out_file or OUT_FILE
     progress("Накладываю голос на фон…")
     log("[микс] фон=%s голос=%s → %s" % (BG_FILE, voice_wav, out_file))
+    used = LAST_RESULT.get("used")
+    pct = clamp_volume(SYNTH_VOLUME.get(used, 100))
+    log("[микс] громкость голоса: %s %d%% (×%.2f)"
+        % (used or "—", pct, voice_gain(used)))
     if not BG_FILE or not os.path.exists(BG_FILE):
         log("[микс] фон не найден — пишу только голос")
         to_wav(voice_wav, out_file)
         return
+    # alimiter — страховка от клиппинга: громкость можно поднять до 200 %,
+    # а лимитер подрежет только пики. Длительность не меняется.
     fc = ("[0:a]volume=%.2f[bg];"
           "[1:a]volume=%.2f,adelay=%d|%d[vo];"
-          "[bg][vo]amix=inputs=2:duration=first:dropout_transition=0[out]"
-          % (BG_VOLUME, VOICE_VOLUME, BG_DELAY_MS, BG_DELAY_MS))
+          "[bg][vo]amix=inputs=2:duration=first:dropout_transition=0,"
+          "alimiter=limit=0.95:level=false:latency=true[out]"
+          % (BG_VOLUME, voice_gain(used), BG_DELAY_MS, BG_DELAY_MS))
     try:
         p = subprocess.run([FFMPEG, "-y", "-i", BG_FILE, "-i", voice_wav,
                             "-filter_complex", fc, "-map", "[out]",
@@ -1171,7 +1207,8 @@ def load_config(path=None):
 def apply_config(cfg):
     """Настройки из config.json → глобальные параметры модуля.
     Возвращает (out_file, chain); пустые поля игнорируются."""
-    global VOICE, EDGE_VOICES, PIPER_MODEL
+    global VOICE, EDGE_VOICES, PIPER_MODEL, SYNTH_VOLUME
+    SYNTH_VOLUME = dict(DEFAULT_SYNTH_VOLUME)
     if not cfg:
         return None, None
     out = cfg.get("out_file")
@@ -1183,6 +1220,8 @@ def apply_config(cfg):
             if not isinstance(s, dict) or not s.get("name"):
                 continue
             voices[s["name"]] = s.get("voice") or ""
+            if s["name"] in SYNTH_VOLUME:
+                SYNTH_VOLUME[s["name"]] = clamp_volume(s.get("volume", 100))
             if s.get("enabled"):
                 names.append(s["name"])
         if names:
@@ -1208,6 +1247,7 @@ def config_view():
         "edge_voice": VOICE,
         "edge_voices": EDGE_VOICES,
         "piper_model": PIPER_MODEL,
+        "synth_volume": dict(SYNTH_VOLUME),
         "base": BASE,
         "background": BG_FILE,
         "ffmpeg": FFMPEG,

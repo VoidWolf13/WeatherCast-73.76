@@ -157,6 +157,13 @@ def test_random_ui_actions(qapp, tmp_path):
             self.w.move_row(self.w.rows[idx % len(self.w.rows)], direction)
             self._pump()
 
+        @rule(idx=st.integers(min_value=0, max_value=6),
+              value=st.integers(min_value=50, max_value=200))
+        def set_volume(self, idx, value):
+            row = self.w.rows[idx % len(self.w.rows)]
+            row.volume.setValue(value)
+            self._pump()
+
         # ------------------------------------------------ поля времени
         @rule(text=st.sampled_from(HOUR_TEXTS))
         def type_hours(self, text):
@@ -263,6 +270,7 @@ def test_random_ui_actions(qapp, tmp_path):
                           for i in range(self.w.sched.count())],
                 "chain": self.w.active_chain(),
                 "voices": [(r.name, r.voice()) for r in self.w.rows],
+                "volumes": [(r.name, r.volume.value()) for r in self.w.rows],
                 "out": self.w.out_edit.text(),
             }
             second = weather_gui.Window()
@@ -272,11 +280,13 @@ def test_random_ui_actions(qapp, tmp_path):
                               for i in range(second.sched.count())],
                     "chain": second.active_chain(),
                     "voices": [(r.name, r.voice()) for r in second.rows],
+                    "volumes": [(r.name, r.volume.value()) for r in second.rows],
                     "out": second.out_edit.text(),
                 }
                 assert after["times"] == before["times"], "слоты не пережили сохранение"
                 assert after["chain"] == before["chain"], "галочки не пережили сохранение"
                 assert after["voices"] == before["voices"], "голоса не пережили сохранение"
+                assert after["volumes"] == before["volumes"], "громкость не пережила сохранение"
                 assert after["out"] == before["out"], "путь не пережил сохранение"
             finally:
                 second.deleteLater()

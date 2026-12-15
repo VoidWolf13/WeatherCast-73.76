@@ -120,6 +120,9 @@ QSpinBox::up-button:hover, QSpinBox::down-button:hover { background: $BG_HOVER; 
 QSpinBox::up-arrow   { image: url("$ICON_UP"); width: 12px; height: 8px; }
 QSpinBox::down-arrow { image: url("$ICON_DOWN"); width: 12px; height: 8px; }
 QSpinBox::up-arrow:disabled, QSpinBox::down-arrow:disabled { image: none; }
+
+/* компактное поле громкости в строке синтезатора: без кнопок-стрелок */
+QSpinBox#volume { padding: 0 6px; font-weight: 600; }
 QComboBox QAbstractItemView {
     background: $BG_PANEL; border: 1px solid $BORDER; border-radius: 8px;
     padding: 4px; outline: none; selection-background-color: $BG_HOVER;

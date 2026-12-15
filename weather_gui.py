@@ -10,7 +10,7 @@
      состояние видно одним взглядом, без чтения журнала;
   3. строка статуса + главное действие (прогресс и кнопка) — сразу под KPI;
   4. расписание — первое, что настраивают чаще всего;
-  5. синтезаторы — порядок и голоса;
+  5. синтезаторы — порядок, голоса и громкость;
   6. файл погоды — путь сохранения;
   7. журнал — свёрнут, открывается при необходимости.
 
@@ -30,7 +30,8 @@ from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QPushButton, QLabel, QLineEdit, QListWidget, QListWidgetItem,
     QComboBox, QCheckBox, QProgressBar, QFileDialog, QSpinBox,
-    QGroupBox, QMessageBox, QTextEdit, QStyle, QFrame, QSizePolicy,
+    QAbstractSpinBox, QGroupBox, QMessageBox, QTextEdit, QStyle, QFrame,
+    QSizePolicy,
 )
 
 # BASE — каталог для записи (config.json, ПОГОДА.wav): рядом с exe в сборке.
@@ -197,9 +198,9 @@ class MinuteSpin(QSpinBox):
 DEFAULTS = {
     "out_file": os.path.join(BASE, "ПОГОДА.wav"),
     "synth": [
-        {"name": "Edge TTS", "enabled": True, "voice": EDGE_VOICES[0]},
-        {"name": "gTTS", "enabled": True, "voice": ""},
-        {"name": "Piper", "enabled": True, "voice": ""},
+        {"name": "Edge TTS", "enabled": True, "voice": EDGE_VOICES[0], "volume": 100},
+        {"name": "gTTS", "enabled": True, "voice": "", "volume": 100},
+        {"name": "Piper", "enabled": True, "voice": "", "volume": 100},
     ],
     "schedule": [],
 }
@@ -231,7 +232,8 @@ class Worker(QThread):
 class SynthRow:
     """Виджеты одной строки синтезатора (раскладываются в общий QGridLayout)."""
 
-    def __init__(self, name, options, current, enabled, badge, badge_color, on_move):
+    def __init__(self, name, options, current, enabled, badge, badge_color, on_move,
+                 volume=100):
         self.name = name
 
         self.check = QCheckBox()
@@ -254,13 +256,30 @@ class SynthRow:
         if idx >= 0:
             self.combo.setCurrentIndex(idx)
         self.combo.setEnabled(len(options) > 1)   # выбор только если есть из чего
-        self.combo.setMinimumWidth(180)
+        self.combo.setMinimumWidth(150)
         self.combo.setFixedHeight(H)
 
         self.badge = QLabel(badge)
         self.badge.setFixedWidth(56)
         if badge_color:
             self.badge.setStyleSheet("color: %s;" % badge_color)
+
+        # Громкость голоса этого синтезатора. Компактное поле без стрелок:
+        # рядом уже есть ▲▼ порядка, лишние кнопки засоряют строку.
+        self.volume = QSpinBox()
+        self.volume.setObjectName("volume")
+        self.volume.setRange(weather.VOLUME_MIN, weather.VOLUME_MAX)
+        self.volume.setSingleStep(5)
+        self.volume.setSuffix("%")
+        self.volume.setAlignment(Qt.AlignCenter)
+        self.volume.setFixedSize(64, H)
+        self.volume.setKeyboardTracking(False)
+        self.volume.setButtonSymbols(QAbstractSpinBox.NoButtons)
+        self.volume.setValue(weather.clamp_volume(volume))
+        self.volume.setToolTip(
+            "Громкость голоса этого синтезатора, 50–200 %.\n"
+            "100 % — как сейчас; больше — громче.\n"
+            "Действует, когда говорит именно этот движок.")
 
         # ▲▼ — иконками: метрики глифов ▲/▼ разные, кнопки «плыли» по ширине
         sty = QApplication.style()
@@ -394,7 +413,8 @@ class Window(QWidget):
         self.cfg["synth"] = [
             {"name": r.name,
              "enabled": r.check.isChecked(),
-             "voice": r.voice() or ""}
+             "voice": r.voice() or "",
+             "volume": r.volume.value()}
             for r in self.rows
         ]
         self.cfg["schedule"] = [
@@ -419,6 +439,7 @@ class Window(QWidget):
             r.check.toggled.connect(self._touch)
             r.check.toggled.connect(self._refresh_syn_card)
             r.combo.currentIndexChanged.connect(self._touch)
+            r.volume.valueChanged.connect(self._touch)
 
     # -------------------------------------------------- KPI-карточки
     def _make_card(self, title):
@@ -565,7 +586,7 @@ class Window(QWidget):
         root.addWidget(gb_sch)
 
         # синтезаторы
-        gb_syn = QGroupBox("СИНТЕЗАТОРЫ · ПОРЯДОК ЦЕПОЧКИ")
+        gb_syn = QGroupBox("СИНТЕЗАТОРЫ · ПОРЯДОК И ГРОМКОСТЬ")
         vs = QVBoxLayout(gb_syn)
         vs.setContentsMargins(10, 26, 10, 10)
         vs.setSpacing(6)
@@ -659,7 +680,8 @@ class Window(QWidget):
             btext, bcolor = self.badge_for(name)
             row = SynthRow(name, self.voice_options(name),
                            s.get("voice", ""), s.get("enabled", True),
-                           btext, bcolor, self.move_row)
+                           btext, bcolor, self.move_row,
+                           s.get("volume", 100))
             self.rows.append(row)
         self._relayout_synths()
         # расписание: новый формат {time,enabled} или старый ["HH:MM", ...]
@@ -709,7 +731,8 @@ class Window(QWidget):
             self.syn_grid.addWidget(r.label, i, 1)
             self.syn_grid.addWidget(r.combo, i, 2)
             self.syn_grid.addWidget(r.badge, i, 3)
-            self.syn_grid.addWidget(r.order, i, 4)
+            self.syn_grid.addWidget(r.volume, i, 4)
+            self.syn_grid.addWidget(r.order, i, 5)
             r.up.setEnabled(i > 0)
             r.down.setEnabled(i < n - 1)
             r.label.setToolTip("Приоритет: %d" % (i + 1))
@@ -1030,6 +1053,7 @@ class Window(QWidget):
             weather.EDGE_VOICES = [ev] + [v for v in EDGE_VOICES if v != ev]
         pm = next((r.voice() for r in self.rows if r.name == "Piper"), "")
         weather.PIPER_MODEL = pm or None
+        weather.SYNTH_VOLUME = {r.name: r.volume.value() for r in self.rows}
 
         self._fired_slot = slot
         self.save_cfg()
