@@ -23,6 +23,7 @@ Claude здесь.desktop
 # --- Пользовательские данные и логи (не версионируем) ---
 config.json
 runstate.json
+runstate.json.lock
 weather.log
 ПОГОДА.wav
 

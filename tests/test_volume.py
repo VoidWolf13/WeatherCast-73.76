@@ -111,5 +111,40 @@ def test_mix_uses_engine_gain_and_limiter(monkeypatch, tmp_path, used, percent, 
     cmd = captured["cmd"]
     fc = cmd[cmd.index("-filter_complex") + 1]
     assert ("[1:a]volume=%s" % expected) in fc
+    assert "normalize=0" in fc, "без normalize=0 amix скрыто делит громкость на 2"
     assert "alimiter=limit=0.95:level=false:latency=true" in fc
     assert "[0:a]volume=0.35" in fc
+
+
+def test_mix_refuses_when_background_missing(monkeypatch, tmp_path):
+    voice = tmp_path / "voice.wav"
+    voice.write_bytes(b"RIFF0000WAVE")
+    monkeypatch.setattr(weather, "BG_FILE", str(tmp_path / "нет-фона.wav"))
+    weather.LAST_RESULT["used"] = "Edge TTS"
+    with pytest.raises(RuntimeError, match="Фон не найден"):
+        weather.mix(str(voice), str(tmp_path / "out.wav"))
+
+
+def test_mix_raises_on_ffmpeg_failure(monkeypatch, tmp_path):
+    bg = tmp_path / "bg.wav"
+    bg.write_bytes(b"RIFF0000WAVE")
+    voice = tmp_path / "voice.wav"
+    voice.write_bytes(b"RIFF0000WAVE")
+    monkeypatch.setattr(weather, "BG_FILE", str(bg))
+    weather.LAST_RESULT["used"] = "Edge TTS"
+
+    def fake_run(cmd, **kwargs):
+        return types.SimpleNamespace(returncode=1, stderr="boom", stdout="")
+
+    monkeypatch.setattr(weather.subprocess, "run", fake_run)
+    with pytest.raises(RuntimeError, match="свести голос с фоном"):
+        weather.mix(str(voice), str(tmp_path / "out.wav"))
+
+
+def test_verify_output_rejects_missing_and_short(tmp_path):
+    with pytest.raises(RuntimeError, match="не создан"):
+        weather.verify_output(str(tmp_path / "нет.wav"))
+    short = tmp_path / "short.wav"
+    short.write_bytes(b"RIFF0000WAVE")
+    with pytest.raises(RuntimeError, match="слишком мал"):
+        weather.verify_output(str(short))

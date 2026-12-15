@@ -130,6 +130,7 @@ def run_stub(monkeypatch, tmp_path):
     monkeypatch.setattr(weather, "voice_budget", lambda: 20.0)
     monkeypatch.setattr(weather, "fit", lambda pri, target, chain=None: str(voice))
     monkeypatch.setattr(weather, "duration", lambda p: 1.0)
+    monkeypatch.setattr(weather, "verify_output", lambda p: 35.0)
     monkeypatch.setattr(weather, "reset_cancel", lambda: None)
     monkeypatch.setattr(weather, "_check_cancel", lambda: None)
 
@@ -170,3 +171,11 @@ def test_run_relative_path_anchored_to_base(run_stub, monkeypatch, tmp_path):
     out = weather.run("относительный.wav")
     assert out == os.path.join(weather.BASE, "относительный.wav")
     os.remove(out)
+
+
+def test_config_bom_is_read(tmp_path):
+    p = tmp_path / "config.json"
+    p.write_bytes(b"\xef\xbb\xbf" + json.dumps(
+        {"out_file": "bom.wav", "synth": []}).encode("utf-8"))
+    cfg = weather.load_config(str(p))
+    assert cfg["out_file"] == "bom.wav"

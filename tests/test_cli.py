@@ -154,3 +154,117 @@ def test_config_file_is_honoured(cli_env, tmp_path):
     assert weather.cli(["--run", "--config", str(cfg)]) == 0
     assert cli_env[-1]["chain"] == ["Piper"]
     assert cli_env[-1]["out"] == "свой.wav"
+
+
+def _cfg(tmp_path, out="custom.wav", synth=None):
+    p = tmp_path / "custom.json"
+    p.write_text(json.dumps({
+        "out_file": out,
+        "synth": synth or [
+            {"name": "Edge TTS", "enabled": True,
+             "voice": "ru-RU-SvetlanaNeural", "volume": 150},
+            {"name": "Piper", "enabled": True,
+             "voice": "ru_RU-ruslan-medium.onnx", "volume": 140},
+        ],
+    }, ensure_ascii=False), encoding="utf-8")
+    return p
+
+
+def test_no_args_uses_config_and_returns_zero(cli_env, monkeypatch, capsys):
+    monkeypatch.setattr(weather, "load_config", lambda path=None: {
+        "out_file": "noargs.wav",
+        "synth": [{"name": "Piper", "enabled": True, "voice": ""}],
+    })
+    assert weather.cli([]) == 0
+    assert cli_env[-1]["out"] == "noargs.wav"
+    assert cli_env[-1]["chain"] == ["Piper"]
+    assert weather.read_runstate()["last_run"]["ok"] is True
+    assert "Готово:" in capsys.readouterr().out
+
+
+def test_config_voice_and_volume_survive(cli_env, tmp_path):
+    cfg = _cfg(tmp_path)
+    assert weather.cli(["--run", "--config", str(cfg)]) == 0
+    assert weather.VOICE == "ru-RU-SvetlanaNeural"
+    assert weather.SYNTH_VOLUME["Edge TTS"] == 150
+    assert weather.SYNTH_VOLUME["Piper"] == 140
+    assert weather.PIPER_MODEL.endswith("ru_RU-ruslan-medium.onnx")
+
+
+def test_cli_overrides_win_over_config(cli_env, tmp_path):
+    cfg = _cfg(tmp_path)
+    assert weather.cli(["--run", "--config", str(cfg),
+                        "--voice", "ru-RU-DmitryNeural",
+                        "--piper-model", "other.onnx"]) == 0
+    assert weather.VOICE == "ru-RU-DmitryNeural"
+    assert weather.PIPER_MODEL == "other.onnx"
+
+
+def test_show_config_reflects_custom_config(cli_env, tmp_path, capsys):
+    cfg = _cfg(tmp_path)
+    assert weather.cli(["--show-config", "--config", str(cfg)]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["out_file"] == "custom.wav"
+    assert data["synth_chain"] == ["Edge TTS", "Piper"]
+
+
+def test_slot_whitespace_is_normalized(cli_env, capsys):
+    assert weather.cli(["--run", "--slot", " 09:00 "]) == 0
+    assert weather.cli(["--run", "--slot", "09:00"]) == 0
+    assert len(cli_env) == 1
+    st = weather.read_runstate()
+    assert " 09:00 " not in st.get("slot_results", {})
+    assert "09:00" in st["slot_results"]
+
+
+def test_unicode_slot_rejected_without_traceback(cli_env, capsys):
+    assert weather.valid_slot("²²:²²") is False
+    assert weather.cli(["--run", "--slot", "²²:²²"]) == 2
+    assert cli_env == []
+    assert "Некорректное время слота" in capsys.readouterr().err
+
+
+def test_explicit_missing_config_is_error(cli_env, tmp_path):
+    assert weather.cli(["--run", "--config", str(tmp_path / "нет.json")]) == 2
+    assert cli_env == []
+
+
+def test_unwritable_runstate_aborts_slot(cli_env, monkeypatch, tmp_path):
+    monkeypatch.setattr(weather, "RUNSTATE", str(tmp_path / "нет" / "runstate.json"))
+    assert weather.cli(["--run", "--slot", "09:00"]) == 1
+    assert cli_env == [], "без надёжной отметки слота синтез запускать нельзя"
+
+
+def test_selftest_uses_config_chain(cli_env, tmp_path, monkeypatch):
+    cfg = _cfg(tmp_path)
+    seen = {}
+
+    def fake_selftest(chain=None):
+        seen["chain"] = chain
+        return {"ok": True}
+
+    monkeypatch.setattr(weather, "selftest", fake_selftest)
+    assert weather.cli(["--selftest", "--config", str(cfg)]) == 0
+    assert seen["chain"] == ["Edge TTS", "Piper"]
+
+
+def test_all_disabled_config_does_not_fall_back_to_default_chain():
+    out, chain = weather.apply_config({"synth": [
+        {"name": "Edge TTS", "enabled": False},
+        {"name": "gTTS", "enabled": False},
+        {"name": "Piper", "enabled": False},
+    ]})
+    assert out is None and chain == []
+    try:
+        with pytest.raises(RuntimeError):
+            weather.synthesize(["Текст"], chain=[])
+    finally:
+        weather.cleanup_tmp()
+
+
+def test_failed_run_is_logged(cli_env, monkeypatch, tmp_path):
+    monkeypatch.setattr(weather, "run", lambda out_file=None, chain=None:
+                        (_ for _ in ()).throw(RuntimeError("сеть легла")))
+    assert weather.cli(["--run"]) == 1
+    text = (tmp_path / "weather.log").read_text(encoding="utf-8")
+    assert "[ошибка] сеть легла" in text

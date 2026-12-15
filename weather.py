@@ -25,6 +25,9 @@ WeatherCast 73.76 — прогноз погоды для радиоэфира (�
 import os
 import sys
 import json
+import re
+import time
+import threading
 import argparse
 import asyncio
 import subprocess
@@ -33,6 +36,7 @@ import shutil
 import urllib.request
 import urllib.parse
 import datetime
+from contextlib import contextmanager
 
 # Консольные подпроцессы (ffmpeg/ffprobe/piper) в GUI-сборке под Windows
 # создают мелькающие окна cmd — CREATE_NO_WINDOW их прячет. На Linux флаг = 0.
@@ -49,6 +53,20 @@ PROGRESS_HOOK = None
 # Результат последнего синтеза: какой движок сработал и какие были пропущены.
 # Заполняет synthesize(); читает интерфейс (weather_gui.py) для статуса «N/N».
 LAST_RESULT = {}
+
+# Временные каталоги синтеза, созданные в этом процессе. run() убирает их
+# в finally, чтобы %TEMP% не рос на несколько мегабайт после каждого выпуска.
+_TMP_DIRS = []
+
+
+def cleanup_tmp(since=0):
+    """Удалить временные каталоги синтеза, созданные после позиции since."""
+    while len(_TMP_DIRS) > since:
+        d = _TMP_DIRS.pop()
+        try:
+            shutil.rmtree(d, ignore_errors=True)
+        except Exception:  # noqa
+            pass
 
 
 # ---- кооперативная отмена ----
@@ -243,10 +261,15 @@ STATION_URL = "https://radio7.ru" # сайт станции
 LAT, LON = 47.2357, 39.7015          # Ростов-на-Дону
 CITY     = "В Ростове"                # предложный падеж для эфира
 VOICE    = "ru-RU-DmitryNeural"       # запасной: ru-RU-SvetlanaNeural
+_MSK     = datetime.timezone(datetime.timedelta(hours=3))  # Европейская Москва, без DST
 
 BG_DELAY_MS  = 4000                   # голос начинается через 4 с после фона
 BG_VOLUME    = 0.35                   # фон тише
 GTTS_ATEMPO  = 1.28                   # gTTS от природы медленный — ускоряем
+GTTS_TIMEOUT_S = 30                   # резерв не должен висеть в сети бесконечно
+PIPER_TIMEOUT_S = 30                  # локальный синтез тоже ограничиваем
+OUTPUT_S     = 35.0                   # целевая длительность эфирного файла
+OUTPUT_TOLERANCE_S = 0.15             # допуск проверки длительности
 
 # Open-Meteo: хост по умолчанию в этой сети отваливается по таймауту,
 # historical-forecast-api работает. Порядок = порядок попыток.
@@ -267,27 +290,52 @@ _HUNDS = ["", "сто", "двести", "триста", "четыреста", "�
           "семьсот", "восемьсот", "девятьсот"]
 
 
-def num_word(n):
-    """Число прописью, мужской род (0..9999)."""
-    n = int(round(abs(n)))
-    if n == 0:
-        return "ноль"
+def _num_below_1000(n, feminine=False):
+    """Число 0..999 прописью; feminine — «одна/две» для тысяч."""
     out = []
-    if n >= 1000:
-        th = n // 1000
-        if th == 1:
-            out.append("одна тысяча")
-        elif th == 2:
-            out.append("две тысячи")
-        else:
-            out.append(num_word(th) + " тысяч")
-        n %= 1000
     if n >= 100:
         out.append(_HUNDS[n // 100]); n %= 100
     if n >= 20:
         out.append(_TENS[n // 10]); n %= 10
     if n > 0:
-        out.append(_UNITS[n])
+        if feminine and n == 1:
+            out.append("одна")
+        elif feminine and n == 2:
+            out.append("две")
+        else:
+            out.append(_UNITS[n])
+    return " ".join(out)
+
+
+# (степень, формы слова, женский род для единиц/двух)
+_WORD_GROUPS = [
+    (10 ** 12, ("триллион", "триллиона", "триллионов"), False),
+    (10 ** 9, ("миллиард", "миллиарда", "миллиардов"), False),
+    (10 ** 6, ("миллион", "миллиона", "миллионов"), False),
+    (1000, ("тысяча", "тысячи", "тысяч"), True),
+]
+
+
+def num_word(n):
+    """Число прописью (0..999 999 999 999).
+
+    Тысячи — женского рода: «одна тысяча», «двадцать одна тысяча»,
+    «три тысячи»; миллионы/миллиарды — мужского: «один миллион»,
+    «два миллиарда». Раньше «3000» давало «три тысяч».
+    """
+    n = int(round(abs(n)))
+    if n == 0:
+        return "ноль"
+    if n >= 10 ** 15:
+        return str(n)
+    out = []
+    for base, forms, feminine in _WORD_GROUPS:
+        if n >= base:
+            q, n = divmod(n, base)
+            out.append(_num_below_1000(q, feminine=feminine) + " "
+                       + plural(q, *forms))
+    if n:
+        out.append(_num_below_1000(n))
     return " ".join(out)
 
 
@@ -296,16 +344,22 @@ _GEN = ["нуля", "одного", "двух", "трёх", "четырёх", "�
         "пятнадцати", "шестнадцати", "семнадцати", "восемнадцати", "девятнадцати"]
 _GEN_TENS = ["", "", "двадцати", "тридцати", "сорока", "пятидесяти", "шестидесяти",
              "семидесяти", "восьмидесяти", "девяноста"]
+_GEN_HUNDS = ["", "ста", "двухсот", "трёхсот", "четырёхсот", "пятисот",
+              "шестисот", "семисот", "восьмисот", "девятисот"]
 
 
 def num_gen(n):
-    """Родительный падеж (для «до …», «от … до …»), 0..99."""
+    """Родительный падеж (для «до …», «от … до …»), 0..999."""
     n = int(round(abs(n)))
     if n < 20:
         return _GEN[n]
     if n < 100:
         t, u = n // 10, n % 10
         return _GEN_TENS[t] + (" " + _GEN[u] if u else "")
+    if n < 1000:
+        h, rem = divmod(n, 100)
+        head = _GEN_HUNDS[h]
+        return head if not rem else head + " " + num_gen(rem)
     return num_word(n)
 
 
@@ -372,11 +426,14 @@ def wmo(code):
     WMO теперь только одно общее слово на код, поэтому и запасное — оттуда)."""
     if code is None:
         return "облачно", False
-    return WMO.get(int(code), ("облачно", False))
+    try:
+        return WMO.get(int(code), ("облачно", False))
+    except (TypeError, ValueError):
+        return "облачно", False
 
 
 def _precip_type(codes):
-    """Тип осадков по списку кодов WMO: «гроза» > «снег» > «дождь».
+    """Тип осадков по списку кодов WMO: «гроза» > «снег» > «дождь» > «морось».
     None — осадков нет. Нужно для отдельного предложения про осадки завтра:
     доминирующий код дня может не назвать кратковременный дождь или снег."""
     kinds = set()
@@ -386,13 +443,11 @@ def _precip_type(codes):
         t, wet = wmo(c)
         if not wet:
             continue
-        if t == "гроза":
-            kinds.add("гроза")
-        elif t == "снег":
-            kinds.add("снег")
+        if t in ("гроза", "снег", "морось"):
+            kinds.add(t)
         else:
             kinds.add("дождь")
-    for k in ("гроза", "снег", "дождь"):
+    for k in ("гроза", "снег", "дождь", "морось"):
         if k in kinds:
             return k
     return None
@@ -440,15 +495,21 @@ def _fetch_openmeteo():
     # чтобы работать и в IPv6-only сети.
     for host in API_HOSTS:
         for force_v4 in (True, False):
+            _check_cancel()
             try:
                 req = urllib.request.Request(host + "?" + qs,
                                              headers={"User-Agent": "WeatherCast-73.76/1.0"})
                 with _open(req, timeout=20, force_v4=force_v4) as r:
                     if r.status == 200:
-                        return json.loads(r.read().decode("utf-8"))
+                        payload = json.loads(r.read().decode("utf-8"))
+                        _check_cancel()
+                        return payload
                     last = "HTTP %s" % r.status
+            except Cancelled:
+                raise
             except Exception as e:  # noqa
                 last = "%s: %s" % (host, e)
+    _check_cancel()
     raise RuntimeError("Open-Meteo недоступен: %s" % last)
 
 
@@ -457,7 +518,6 @@ def _fetch_openmeteo():
 # (WinError 10054 «удалённый хост разорвал подключение»). met.no — независимый
 # источник; его ответ приводим к структуре Open-Meteo, чтобы build_text не менялся.
 _METNO_URL = "https://api.met.no/weatherapi/locationforecast/2.0/compact"
-_MSK = datetime.timezone(datetime.timedelta(hours=3))   # Europe/Moscow, без DST
 
 
 def _metno_code(sym):
@@ -510,6 +570,7 @@ def _fetch_metno():
     last = None
     raw = None
     for force_v4 in (True, False):
+        _check_cancel()
         try:
             req = urllib.request.Request(
                 _METNO_URL + "?" + qs,
@@ -519,29 +580,43 @@ def _fetch_metno():
                     last = "HTTP %s" % r.status
                     continue
                 raw = json.loads(r.read().decode("utf-8"))
+                _check_cancel()
                 break
+        except Cancelled:
+            raise
         except Exception as e:  # noqa
             last = str(e)
+    _check_cancel()
     if raw is None:
         raise RuntimeError("met.no: %s" % last)
 
-    ts = raw.get("properties", {}).get("timeseries", [])
-    if not ts:
+    props = raw.get("properties") if isinstance(raw, dict) else None
+    ts = props.get("timeseries") if isinstance(props, dict) else None
+    if not isinstance(ts, list) or not ts:
         raise RuntimeError("met.no: пустой timeseries")
 
     hourly = {"time": [], "temperature_2m": [], "weather_code": [],
               "wind_speed_10m": [], "wind_direction_10m": [],
               "wind_gusts_10m": [], "pressure_msl": [], "relative_humidity_2m": []}
     for point in ts:
-        d = point.get("data", {})
-        inst = d.get("instant", {}).get("details", {})
+        if not isinstance(point, dict):
+            continue
+        try:
+            t_iso = _metno_dt(str(point.get("time", ""))).strftime("%Y-%m-%dT%H:%M:%S")
+        except Exception:  # noqa
+            continue
+        d = point.get("data") if isinstance(point.get("data"), dict) else {}
+        inst_obj = d.get("instant") if isinstance(d.get("instant"), dict) else {}
+        inst = inst_obj.get("details") if isinstance(inst_obj.get("details"), dict) else {}
         sym = None
         for key in ("next_1_hours", "next_6_hours", "next_12_hours"):
-            s = d.get(key, {}).get("summary", {}).get("symbol_code")
+            part = d.get(key) if isinstance(d.get(key), dict) else {}
+            summary = part.get("summary") if isinstance(part.get("summary"), dict) else {}
+            s = summary.get("symbol_code")
             if s:
                 sym = s
                 break
-        hourly["time"].append(_metno_dt(point["time"]).strftime("%Y-%m-%dT%H:%M:%S"))
+        hourly["time"].append(t_iso)
         hourly["temperature_2m"].append(inst.get("air_temperature"))
         hourly["weather_code"].append(_metno_code(sym))
         hourly["wind_speed_10m"].append(inst.get("wind_speed"))
@@ -579,6 +654,40 @@ def _fetch_metno():
     return {"current": cur, "hourly": hourly, "daily": daily}
 
 
+def _today_msk():
+    """Сегодняшняя дата по Москве: данные Open-Meteo/met.no всегда в MSK,
+    а системные часы могут быть в другом поясе."""
+    return datetime.datetime.now(_MSK).date()
+
+
+def _is_number(value):
+    """Настоящее число (bool в JSON — не температура)."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _looks_like_weather(data):
+    """Есть ли в ответе минимум для эфира: текущая температура и часовой ряд.
+    200-JSON с ошибкой или пустым объектом не должен считаться прогнозом —
+    иначе met.no не подключится, а build_text отдаст пустой текст."""
+    if not isinstance(data, dict):
+        return False
+    cur = data.get("current")
+    if not isinstance(cur, dict):
+        return False
+    if not _is_number(cur.get("temperature_2m")):
+        return False
+    hourly = data.get("hourly")
+    if not isinstance(hourly, dict):
+        return False
+    times = hourly.get("time")
+    temps = hourly.get("temperature_2m")
+    if not isinstance(times, list) or not times:
+        return False
+    if not isinstance(temps, list) or not temps:
+        return False
+    return True
+
+
 def fetch_weather():
     """Прогноз для Ростова. Сначала Open-Meteo, при полном отказе — met.no.
 
@@ -587,22 +696,32 @@ def fetch_weather():
     сменился на резервный, слушатель не должен слышать старое название."""
     try:
         data = _fetch_openmeteo()
+        if not _looks_like_weather(data):
+            raise RuntimeError("Open-Meteo: неполный ответ")
         data["source"] = "Open-Meteo"
         return data
+    except Cancelled:
+        raise
     except Exception as e:  # noqa
         om_err = str(e)
     try:
         data = _fetch_metno()
+        if not _looks_like_weather(data):
+            raise RuntimeError("met.no: неполный ответ")
         data["source"] = "met.no"
         return data
+    except Cancelled:
+        raise
     except Exception as e:  # noqa
         raise RuntimeError("Погодные API недоступны — %s | %s" % (om_err, e))
 
 
 # ================================================================ текст прогноза
 def _temp(t):
-    """Температура отдельным числом: «пять», «минус пять». «Плюс» не проговариваем."""
-    return ("минус " if t < 0 else "") + num_word(abs(t))
+    """Температура отдельным числом: «пять», «минус пять». «Плюс» не проговариваем.
+    Округляем ДО знака: −0,4 °C — это «ноль», а не «минус ноль»."""
+    v = int(round(t))
+    return ("минус " if v < 0 else "") + num_word(abs(v))
 
 
 def _temp_range(lo, hi, gen=False):
@@ -655,24 +774,54 @@ def _wind_speed(wmin, wmax):
         num_gen(a), num_gen(b), plural(b, "метра", "метров", "метров"))
 
 
-def _hours(hourly, day_off, h0, h1):
-    """Индексы часов за сутки (day_off дней от сегодня) в интервале [h0; h1)."""
-    base = datetime.date.today() + datetime.timedelta(days=day_off)
-    times = hourly.get("time", [])
-    return [i for i, ts in enumerate(times)
-            if datetime.datetime.fromisoformat(ts).date() == base
-            and h0 <= datetime.datetime.fromisoformat(ts).hour < h1]
+def _hours(hourly, day_off, h0, h1, base=None):
+    """Индексы часов за сутки (day_off дней от сегодня, по Москве) в [h0; h1)."""
+    if not isinstance(hourly, dict):
+        return []
+    today = base or _today_msk()
+    base_day = today + datetime.timedelta(days=day_off)
+    times = hourly.get("time") or []
+    idx = []
+    for i, ts in enumerate(times):
+        try:
+            dt = datetime.datetime.fromisoformat(str(ts))
+        except (TypeError, ValueError):
+            continue
+        if dt.date() == base_day and h0 <= dt.hour < h1:
+            idx.append(i)
+    return idx
 
 
 def _pick(hourly, key, idx, fn=min):
-    vals = [hourly[key][i] for i in idx if hourly.get(key) and hourly[key][i] is not None]
+    if not isinstance(hourly, dict):
+        return None
+    arr = hourly.get(key)
+    if not isinstance(arr, list):
+        return None
+    vals = [arr[i] for i in idx if i < len(arr) and _is_number(arr[i])]
     return fn(vals) if vals else None
 
 
 def _pick_mid(hourly, key, idx):
     """Среднее значение параметра за набор часов (давление/влажность)."""
-    vals = [hourly[key][i] for i in idx if hourly.get(key) and hourly[key][i] is not None]
+    if not isinstance(hourly, dict):
+        return None
+    arr = hourly.get(key)
+    if not isinstance(arr, list):
+        return None
+    vals = [arr[i] for i in idx if i < len(arr) and _is_number(arr[i])]
     return (sum(vals) / len(vals)) if vals else None
+
+
+def _date_index(dates, target):
+    """Индекс даты target в daily.time (строки YYYY-MM-DD); None, если нет."""
+    for i, d in enumerate(dates or []):
+        try:
+            if datetime.date.fromisoformat(str(d)) == target:
+                return i
+        except (TypeError, ValueError):
+            continue
+    return None
 
 
 def build_text(data):
@@ -684,16 +833,21 @@ def build_text(data):
        1 — температура+погода дня/ночи/завтра  4 — давление
        2 — ветер (только скорость, без порывов) 5 — осадки завтра (низший)
     Направление ветра не называем — только скорость."""
-    cur, daily, hourly = data.get("current", {}), data.get("daily", {}), data.get("hourly", {})
+    data = data if isinstance(data, dict) else {}
+    cur = data.get("current") if isinstance(data.get("current"), dict) else {}
+    daily = data.get("daily") if isinstance(data.get("daily"), dict) else {}
+    hourly = data.get("hourly") if isinstance(data.get("hourly"), dict) else {}
+    today = _today_msk()
+    src = data.get("source") if isinstance(data.get("source"), str) else ""
     out = []
+    source_announced = False
 
     # 1. Сейчас — только температура (ядро, не режется). Погоду в блоке
     #    «сейчас» не называем — по требованию эфира.
     #    Реальный источник данных (Open-Meteo или резервный met.no) называем
     #    в самом начале и с тем же приоритетом 0, чтобы фраза не вырезалась.
     t = cur.get("temperature_2m")
-    if t is not None:
-        src = data.get("source")
+    if _is_number(t):
         if src:
             lead = "По данным %s, " % src
             city = CITY[:1].lower() + CITY[1:]
@@ -702,9 +856,10 @@ def build_text(data):
         out.append((0, "%s%s сейчас %s %s." % (
             lead, city, _temp(t),
             plural(t, "градус", "градуса", "градусов"))))
+        source_announced = bool(src)
 
     # 2. Сегодня днём (9:00–19:00): температура+погода, ветер, давление, влажность
-    di = _hours(hourly, 0, 9, 19)
+    di = _hours(hourly, 0, 9, 19, base=today)
     if di:
         lo = _pick(hourly, "temperature_2m", di, min)
         hi = _pick(hourly, "temperature_2m", di, max)
@@ -731,7 +886,7 @@ def build_text(data):
 
     # 3. Ночью (21:00–07:00): температура и погода, затем (низший приоритет)
     #    влажность и давление — заполняют эфир при запасе времени.
-    ni = _hours(hourly, 0, 21, 24) + _hours(hourly, 1, 0, 7)
+    ni = _hours(hourly, 0, 21, 24, base=today) + _hours(hourly, 1, 0, 7, base=today)
     if ni:
         lo = _pick(hourly, "temperature_2m", ni, min)
         hi = _pick(hourly, "temperature_2m", ni, max)
@@ -758,10 +913,16 @@ def build_text(data):
     #    влажность не даём. В КОНЕЦ блока — отдельное предложение про осадки
     #    самым низким приоритетом (5): при нехватке времени уходит первым,
     #    при запасе — добирает эфир.
-    dates = daily.get("time", [])
-    if len(dates) >= 2:
-        lo, hi = daily["temperature_2m_min"][1], daily["temperature_2m_max"][1]
-        w, wet = wmo(daily.get("weather_code", [None, None])[1])
+    dates = daily.get("time") or []
+    tomorrow = today + datetime.timedelta(days=1)
+    ti = _date_index(dates, tomorrow)
+    mins = daily.get("temperature_2m_min") or []
+    maxs = daily.get("temperature_2m_max") or []
+    codes_daily = daily.get("weather_code") or []
+    if (ti is not None and ti < len(mins) and ti < len(maxs)
+            and _is_number(mins[ti]) and _is_number(maxs[ti])):
+        lo, hi = mins[ti], maxs[ti]
+        w, wet = wmo(codes_daily[ti] if ti < len(codes_daily) else None)
         out.append((1, "Завтра %s %s, %s." % (
             _temp_range(lo, hi),
             _deg_range(lo, hi),
@@ -770,12 +931,14 @@ def build_text(data):
         # часовым кодам: доминирующий код дня может не назвать кратковременный
         # дождь/снег. Ночные часы завтра в расчёт не берём. Не дублируем уже
         # сказанное в основной фразе.
-        d1_all = _hours(hourly, 1, 9, 19)
-        codes = [hourly["weather_code"][i] for i in d1_all
-                 if hourly.get("weather_code") and hourly["weather_code"][i] is not None]
+        d1_all = _hours(hourly, 1, 9, 19, base=today)
+        wc = hourly.get("weather_code")
+        codes = [wc[i] for i in d1_all
+                 if isinstance(wc, list) and i < len(wc) and wc[i] is not None]
         ptype = _precip_type(codes) if codes else None
         if ptype and ptype not in w:
-            out.append((5, "%s %s." % ("Возможна" if ptype == "гроза" else "Возможен", ptype)))
+            head = "Возможна" if ptype in ("гроза", "морось") else "Возможен"
+            out.append((5, "%s %s." % (head, ptype)))
         elif not ptype and not wet:
             out.append((5, "Без осадков."))
         # Детали завтра (низший приоритет): влажность и давление — заполняют
@@ -790,6 +953,13 @@ def build_text(data):
             p = int(round(p * 0.750062))
             out.append((7, "Атмосферное давление %s %s ртутного столба." % (
                 num_word(p), plural(p, "миллиметр", "миллиметра", "миллиметров"))))
+
+    # Если текущей температуры нет, источник всё равно обязан прозвучать:
+    # цепляем его к первому реально сформированному блоку.
+    if src and not source_announced and out:
+        first = out[0][1]
+        first = first[:1].lower() + first[1:]
+        out[0] = (0, "По данным %s, в Ростове %s" % (src, first))
 
     return out
 
@@ -903,6 +1073,39 @@ def clamp_volume(value, default=100):
     return max(VOLUME_MIN, min(VOLUME_MAX, n))
 
 
+async def _cancelable_await(coro):
+    """Ждать корутину, но проверять CANCEL каждые 0.1 с.
+
+    edge_tts.Communicate.save() — сетевой вызов до 45 с; без этой обёртки
+    отмена синтеза не замечалась до конца попытки. При отмене задача
+    отменяется штатно (aiohttp закрывает соединение), без terminate потока.
+    """
+    task = asyncio.ensure_future(coro)
+    try:
+        while not task.done():
+            _check_cancel()
+            await asyncio.sleep(0.1)
+        return await task
+    finally:
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except BaseException:  # noqa
+                pass
+
+
+async def _cancelable_sleep(seconds):
+    loop = asyncio.get_running_loop()
+    end = loop.time() + seconds
+    while True:
+        _check_cancel()
+        left = end - loop.time()
+        if left <= 0:
+            return
+        await asyncio.sleep(min(0.1, left))
+
+
 def synth_edge(sentences, mp3):
     """Edge TTS: отправляем ВЕСЬ текст одной фразой — один запрос вместо N.
     Паузы между предложениями расставляет сам Edge (естественные, короткие),
@@ -919,23 +1122,29 @@ def synth_edge(sentences, mp3):
         for v in dict.fromkeys(EDGE_VOICES):
             label = EDGE_VOICE_LABELS.get(v, v)
             for k in range(EDGE_TRIES):
+                _check_cancel()
                 progress("Edge TTS: %s, попытка %d из %d…"
                          % (label, k + 1, EDGE_TRIES))
                 try:
                     await asyncio.wait_for(
-                        edge_tts.Communicate(text, v).save(mp3),
+                        _cancelable_await(
+                            edge_tts.Communicate(text, v).save(mp3)),
                         timeout=EDGE_TIMEOUT_S)
                     if os.path.getsize(mp3) > 0:
                         log("[edge-tts] ок: голос %s, попытка %d, %.1f кБ"
                             % (v, k + 1, os.path.getsize(mp3) / 1024.0))
                         return True
+                except Cancelled:
+                    raise
                 except Exception as e:  # noqa
                     log("[edge-tts] %s: %s" % (type(e).__name__, str(e)[:100]))
-                await asyncio.sleep(1.5 * (k + 1))
+                await _cancelable_sleep(1.5 * (k + 1))
         return False
 
     try:
         return asyncio.run(run())
+    except Cancelled:
+        raise
     except Exception as e:  # noqa
         log("[edge-tts] сбой: %s" % e)
         return False
@@ -948,7 +1157,8 @@ def synth_gtts(sentences, mp3):
     except ImportError:
         return False
     try:
-        gTTS(text=" ".join(sentences), lang="ru", slow=False).save(mp3)
+        gTTS(text=" ".join(sentences), lang="ru", slow=False,
+             timeout=GTTS_TIMEOUT_S).save(mp3)
         return os.path.getsize(mp3) > 0
     except Exception as e:  # noqa
         log("[gTTS] %s" % e)
@@ -1004,7 +1214,7 @@ def synth_piper(sentences, wav):
         p = subprocess.run([exe, "--model", model, "--output_file", wav],
                            input=" ".join(sentences).encode("utf-8"),
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                           creationflags=NOWIN)
+                           timeout=PIPER_TIMEOUT_S, creationflags=NOWIN)
         return p.returncode == 0 and os.path.getsize(wav) > 0
     except Exception as e:  # noqa
         log("[piper] %s" % e)
@@ -1015,6 +1225,7 @@ def synthesize(sentences, chain=None):
     """Пробует генераторы в заданном порядке; возвращает путь к WAV с голосом.
     chain — список имён в порядке приоритета (None → SYNTH_CHAIN)."""
     tmp = tempfile.mkdtemp(prefix="wtts_out_")
+    _TMP_DIRS.append(tmp)
     wav = os.path.join(tmp, "voice.wav")
     mp3 = os.path.join(tmp, "voice.mp3")
 
@@ -1025,6 +1236,7 @@ def synthesize(sentences, chain=None):
     }
     if chain is None:
         chain = SYNTH_CHAIN or list(registry)
+    chain = list(chain)
     skipped = []
     for name in chain:
         _check_cancel()
@@ -1033,12 +1245,25 @@ def synthesize(sentences, chain=None):
             continue
         progress("Синтез речи: %s…" % name)
         if fn():
+            try:
+                if name != "Piper":
+                    to_wav(mp3, wav)
+                if name == "gTTS" and GTTS_ATEMPO > 1.001:
+                    wav = _atempo(wav, GTTS_ATEMPO)
+                wav = shorten_pauses(wav)
+                if not wav or not os.path.isfile(wav) or os.path.getsize(wav) <= 0:
+                    raise RuntimeError("пустой звук после подготовки")
+            except Cancelled:
+                raise
+            except Exception as e:  # noqa
+                # Успешный synth_edge с битым mp3 — это сбой движка, а не
+                # повод останавливать цепочку: пробуем gTTS/Piper.
+                log("[синтез] %s: сбой подготовки звука: %s" % (name, e))
+                skipped.append(name)
+                progress("%s не сработал — пробую следующий…" % name)
+                continue
+            _check_cancel()
             progress("Голос получен: %s" % name)
-            if name != "Piper":
-                to_wav(mp3, wav)
-            if name == "gTTS" and GTTS_ATEMPO > 1.001:
-                wav = _atempo(wav, GTTS_ATEMPO)
-            wav = shorten_pauses(wav)
             log("[синтез] %s, фраз: %d" % (name, len(sentences)))
             LAST_RESULT.clear()
             LAST_RESULT.update({"used": name, "skipped": list(skipped),
@@ -1048,6 +1273,8 @@ def synthesize(sentences, chain=None):
         progress("%s не сработал — пробую следующий…" % name)
     LAST_RESULT.clear()
     LAST_RESULT.update({"used": None, "skipped": list(skipped), "total": len(chain)})
+    if not chain:
+        raise RuntimeError("Ни один синтезатор не выбран")
     raise RuntimeError("Ни один синтезатор не сработал (%s)" % ", ".join(chain))
 
 
@@ -1076,12 +1303,14 @@ def fit(pri_sents, target, chain=None):
             dur = duration(wav)
     if dur and dur > target:
         atempo = min(dur / target, 1.15)          # не быстрее +15%
+        _check_cancel()
         if atempo > 1.001:
             progress("Ускоряю голос до окна эфира…")
             out = os.path.join(os.path.dirname(wav), "voice_fit.wav")
             subprocess.run([FFMPEG, "-y", "-i", wav, "-filter:a", "atempo=%.4f" % atempo,
                             "-ar", "44100", "-ac", "2", out],
-                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           creationflags=NOWIN)
             wav, dur = out, duration(out)
     if dur:
         log("[подгонка] голос %.1f с (цель %.1f с)" % (dur, target))
@@ -1101,9 +1330,11 @@ def voice_gain(engine=None):
 
 def mix(voice_wav, out_file=None):
     """Фон + голос с задержкой; громкость голоса — процент синтезатора.
-    Диагностика: ffmpeg запускается с захватом stderr — иначе сбой микса
-    неотличим от «не сработало» (журнал молчит). При сбое — аварийный
-    даунмикс: пишем только голос, лишь бы файл для эфира был."""
+    Диагностика: ffmpeg запускается с захватом stderr. Файл для эфира обязан
+    быть 35-секундным миксом с фоном; при отсутствии фона или сбое ffmpeg
+    бросаем ошибку, а не подсовываем в эфир голос без фона.
+    ВАЖНО: amix=normalize=0 — иначе ffmpeg делит каждый вход на число
+    активных дорожек, и «100 %» превращается в 0.5× движка."""
     _check_cancel()
     out_file = out_file or OUT_FILE
     progress("Накладываю голос на фон…")
@@ -1113,14 +1344,14 @@ def mix(voice_wav, out_file=None):
     log("[микс] громкость голоса: %s %d%% (×%.2f)"
         % (used or "—", pct, voice_gain(used)))
     if not BG_FILE or not os.path.exists(BG_FILE):
-        log("[микс] фон не найден — пишу только голос")
-        to_wav(voice_wav, out_file)
-        return
+        msg = "Фон не найден: %s" % (BG_FILE or "не задан")
+        log("[микс] " + msg)
+        raise RuntimeError(msg)
     # alimiter — страховка от клиппинга: громкость можно поднять до 200 %,
     # а лимитер подрежет только пики. Длительность не меняется.
     fc = ("[0:a]volume=%.2f[bg];"
           "[1:a]volume=%.2f,adelay=%d|%d[vo];"
-          "[bg][vo]amix=inputs=2:duration=first:dropout_transition=0,"
+          "[bg][vo]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
           "alimiter=limit=0.95:level=false:latency=true[out]"
           % (BG_VOLUME, voice_gain(used), BG_DELAY_MS, BG_DELAY_MS))
     try:
@@ -1129,19 +1360,34 @@ def mix(voice_wav, out_file=None):
                             "-ar", "44100", "-ac", "2", out_file],
                            capture_output=True, text=True, creationflags=NOWIN)
     except Exception as e:  # noqa
-        log("[микс] сбой вызова ffmpeg: %s" % e)
-        to_wav(voice_wav, out_file)
-        return
+        msg = "Не удалось запустить ffmpeg для микса: %s" % e
+        log("[микс] " + msg)
+        raise RuntimeError(msg)
     if p.returncode != 0:
-        log("[микс] ffmpeg rc=%d: %s" % (p.returncode, (p.stderr or "").strip()[-600:]))
-        log("[микс] аварийно: пишу только голос без фона")
-        to_wav(voice_wav, out_file)
-        return
+        detail = (p.stderr or "").strip()[-600:]
+        log("[микс] ffmpeg rc=%d: %s" % (p.returncode, detail))
+        raise RuntimeError("Не удалось свести голос с фоном (ffmpeg rc=%d)" % p.returncode)
     log("[микс] готово: %s (%.0f кБ)" % (out_file, os.path.getsize(out_file) / 1024.0))
 
 
+def verify_output(out_file):
+    """Проверка готового эфирного файла: существует, не пуст, ровно 35 с."""
+    if not out_file or not os.path.isfile(out_file):
+        raise RuntimeError("Эфирный файл не создан: %s" % (out_file or "—"))
+    size = os.path.getsize(out_file)
+    if size <= 1000:
+        raise RuntimeError("Эфирный файл слишком мал: %d байт" % size)
+    dur = duration(out_file)
+    if dur is None:
+        raise RuntimeError("Не удалось измерить длительность эфирного файла")
+    if abs(dur - OUTPUT_S) > OUTPUT_TOLERANCE_S:
+        raise RuntimeError("Длительность эфирного файла %.2f с вместо %.1f с"
+                           % (dur, OUTPUT_S))
+    return dur
+
+
 # ================================================================ main
-def run(out_file=None, chain=None):
+def _run_impl(out_file=None, chain=None):
     out_file = out_file or OUT_FILE
     # Относительный путь (как в config.json: "ПОГОДА.wav") привязываем к каталогу
     # программы, а не к текущему каталогу процесса: GUI мог быть запущен ярлыком
@@ -1170,6 +1416,8 @@ def run(out_file=None, chain=None):
     log("[2/3] Текст…")
     progress("Данные получены, формирую текст…")
     pri = build_text(data)
+    if not pri:
+        raise RuntimeError("Не удалось сформировать текст прогноза: пустые данные")
     _check_cancel()
     target = voice_budget()
     log("--- ТЕКСТ ПРОГНОЗА ---")
@@ -1186,8 +1434,19 @@ def run(out_file=None, chain=None):
     LAST_RESULT.update({"voice_dur": round(vd, 1) if vd else None,
                         "budget": round(target, 1)})
     mix(voice, out_file)
+    out_dur = verify_output(out_file)
+    log("[проверка] эфирный файл: %.2f с, %d байт" % (out_dur, os.path.getsize(out_file)))
     log("Готово: %s" % out_file)
     return out_file
+
+
+def run(out_file=None, chain=None):
+    """Обёртка: чистит временные каталоги синтеза даже при ошибке/отмене."""
+    tmp_start = len(_TMP_DIRS)
+    try:
+        return _run_impl(out_file, chain)
+    finally:
+        cleanup_tmp(tmp_start)
 
 
 # ================================================================ управление извне
@@ -1201,7 +1460,8 @@ def load_config(path=None):
     None равнозначен «настроек нет, работаем по умолчанию»."""
     path = path or os.path.join(BASE, "config.json")
     try:
-        with open(path, encoding="utf-8") as fh:
+        # utf-8-sig: Блокнот Windows может сохранить JSON с BOM.
+        with open(path, encoding="utf-8-sig") as fh:
             data = json.load(fh)
         return data if isinstance(data, dict) else None
     except Exception:  # noqa
@@ -1213,23 +1473,33 @@ def apply_config(cfg):
     Возвращает (out_file, chain); пустые поля игнорируются."""
     global VOICE, EDGE_VOICES, PIPER_MODEL, SYNTH_VOLUME
     SYNTH_VOLUME = dict(DEFAULT_SYNTH_VOLUME)
-    if not cfg:
+    if not isinstance(cfg, dict) or not cfg:
         return None, None
     out = cfg.get("out_file")
+    if not isinstance(out, str):
+        out = None
     chain, voices = None, {}
     synth = cfg.get("synth")
     if isinstance(synth, list):
         names = []
+        seen = False
         for s in synth:
             if not isinstance(s, dict) or not s.get("name"):
                 continue
-            voices[s["name"]] = s.get("voice") or ""
-            if s["name"] in SYNTH_VOLUME:
-                SYNTH_VOLUME[s["name"]] = clamp_volume(s.get("volume", 100))
+            seen = True
+            name = s["name"]
+            voice = s.get("voice")
+            voices[name] = voice if isinstance(voice, str) else ""
+            if name in SYNTH_VOLUME:
+                SYNTH_VOLUME[name] = clamp_volume(s.get("volume", 100))
             if s.get("enabled"):
-                names.append(s["name"])
+                names.append(name)
         if names:
             chain = names
+        elif seen:
+            # Синтезаторы заданы, но все явно выключены. Раньше это было
+            # неотличимо от «настроек нет», и CLI молча брал дефолтную цепочку.
+            chain = []
     if voices.get("Edge TTS"):
         VOICE = voices["Edge TTS"]
         EDGE_VOICES = [VOICE] + [v for v in EDGE_VOICES if v != VOICE]
@@ -1239,15 +1509,16 @@ def apply_config(cfg):
     return out, chain
 
 
-def config_view():
-    """Текущее состояние настроек — для машинного вывода (--show-config, /status)."""
+def config_view(out_file=None, chain=None):
+    """Текущее состояние настроек — для машинного вывода (--show-config, /status).
+    out_file/chain можно передать, если вызывающий уже применил config.json."""
     return {
         "app": APP_NAME,
         "version": VERSION,
         "status": STATUS,
         "author": AUTHOR,
-        "out_file": OUT_FILE,
-        "synth_chain": SYNTH_CHAIN,
+        "out_file": out_file or OUT_FILE,
+        "synth_chain": list(chain) if chain is not None else list(SYNTH_CHAIN),
         "edge_voice": VOICE,
         "edge_voices": EDGE_VOICES,
         "piper_model": PIPER_MODEL,
@@ -1265,31 +1536,126 @@ def config_view():
 # config.json: config.json — пользовательские настройки (правит только GUI),
 # а это — служебное состояние, которое пишут и GUI, и CLI из планировщика.
 
-RUNSTATE = os.path.join(BASE, "runstate.json")
+RUNSTATE = os.path.join(WRITE_DIR, "runstate.json")
+_RUNSTATE_RLOCK = threading.RLock()
+
+
+@contextmanager
+def _runstate_lock(path):
+    """Межпроцессная блокировка RMW runstate (GUI + планировщик).
+
+    Без неё два процесса читают один снимок и затирают fired/слоты друг
+    друга. На POSIX — flock, на Windows — msvcrt; запись при этом атомарная
+    (tmp + os.replace), поэтому чтение без блокировки видит целый файл.
+    """
+    with _RUNSTATE_RLOCK:
+        fh = None
+        try:
+            fh = open(path + ".lock", "a+b")
+        except OSError:
+            fh = None
+        if fh is None:
+            yield
+            return
+        try:
+            if os.name == "nt":
+                import msvcrt
+                fh.seek(0, os.SEEK_END)
+                if fh.tell() == 0:
+                    fh.write(b"\0")
+                    fh.flush()
+                while True:
+                    try:
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        time.sleep(0.02)
+                try:
+                    yield
+                finally:
+                    try:
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+            else:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    try:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+        finally:
+            fh.close()
 
 
 def _load_json(path):
     try:
-        with open(path, encoding="utf-8") as fh:
+        # utf-8-sig: Блокнот Windows может сохранить runstate с BOM.
+        with open(path, encoding="utf-8-sig") as fh:
             d = json.load(fh)
         return d if isinstance(d, dict) else {}
     except Exception:  # noqa
         return {}
 
 
+def _sanitize_runstate(data):
+    """Поля не того типа не должны ронять слоты/интерфейс: считаем их пустыми."""
+    if not isinstance(data, dict):
+        return {}
+    for key in ("last_run", "fired", "slot_results"):
+        if key in data and not isinstance(data[key], dict):
+            data[key] = {}
+    sr = data.get("slot_results")
+    if isinstance(sr, dict):
+        data["slot_results"] = {k: v for k, v in sr.items() if isinstance(v, dict)}
+    return data
+
+
 def _save_json(path, data):
+    """Атомарная запись JSON: tmp в том же каталоге + os.replace.
+    Читатель никогда не увидит полупустой runstate.json."""
+    tmp = None
     try:
-        with open(path, "w", encoding="utf-8") as fh:
+        d = os.path.dirname(os.path.abspath(path)) or "."
+        fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".",
+                                   suffix=".tmp", dir=d)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(data, fh, ensure_ascii=False, indent=1)
-        return True
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        # На Windows os.replace может кратковременно получить PermissionError,
+        # если читатель как раз открыл файл; несколько повторов безопасны.
+        last = None
+        for attempt in range(6):
+            try:
+                os.replace(tmp, path)
+                tmp = None
+                return True
+            except OSError as e:  # noqa
+                last = e
+                time.sleep(0.02 * (attempt + 1))
+        raise last
     except Exception as e:  # noqa
+        if tmp:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
         log("[runstate] не удалось записать %s: %s" % (path, e))
         return False
 
 
 def read_runstate(path=None):
     """Служебное состояние прогонов: last_run, slot_results, fired."""
-    return _load_json(path or RUNSTATE)
+    return _sanitize_runstate(_load_json(path or RUNSTATE))
 
 
 def write_runstate(data, path=None):
@@ -1297,25 +1663,31 @@ def write_runstate(data, path=None):
 
 
 def valid_slot(s):
-    """Проверка формата HH:MM (00-23, 00-59) для --slot: без неё мусорный
-    аргумент попадал и в ключ fired, и в slot_results.
+    """Проверка формата HH:MM (00-23, 00-59) для --slot.
 
-    Строго две цифры в каждом поле: «9:5» и «09:05» иначе дают РАЗНЫЕ ключи
-    fired (GUI пишет %02d:%02d), и один слот отрабатывает дважды — двойной
-    выход в эфир."""
+    Строго ASCII-цифры и две цифры в каждом поле: «9:5», Unicode-цифры
+    иначе дают другие ключи fired (GUI пишет %02d:%02d), и один слот
+    отрабатывает дважды — двойной выход в эфир."""
     s = str(s).strip()
-    if len(s) != 5 or s[2] != ":":
+    if not re.fullmatch(r"[0-9]{2}:[0-9]{2}", s):
         return False
     hh, mm = s[:2], s[3:]
-    if not (hh.isdigit() and mm.isdigit()):
-        return False
     return 0 <= int(hh) <= 23 and 0 <= int(mm) <= 59
+
+
+def normalize_slot(s):
+    """Каноническое 'HH:MM' или None; пробелы по краям допускаем."""
+    if s is None:
+        return None
+    t = str(s).strip()
+    return t if valid_slot(t) else None
 
 
 def record_run(ok, path=None, err=None, slot=None, *, when=None, runstate=None):
     """Записать исход прогона — единая точка для CLI и GUI.
     slot — 'HH:MM' слота, если запуск был по расписанию."""
-    st = read_runstate(runstate)
+    slot = normalize_slot(slot) if slot else None
+    rs_path = runstate or RUNSTATE
     now = when or datetime.datetime.now()
     lr = {
         "ts": now.isoformat(timespec="seconds"),
@@ -1330,13 +1702,19 @@ def record_run(ok, path=None, err=None, slot=None, *, when=None, runstate=None):
         "voice_dur": LAST_RESULT.get("voice_dur"),
         "budget": LAST_RESULT.get("budget"),
     }
-    st["last_run"] = lr
-    if slot:
-        st.setdefault("slot_results", {})[slot] = {
-            "ts": lr["ts"], "ok": lr["ok"], "used": lr["used"],
-            "skipped": lr["skipped"], "total": lr["total"],
-        }
-    write_runstate(st, runstate)
+    with _runstate_lock(rs_path):
+        st = read_runstate(rs_path)
+        st["last_run"] = lr
+        if slot:
+            sr = st.get("slot_results")
+            if not isinstance(sr, dict):
+                sr = {}
+                st["slot_results"] = sr
+            sr[slot] = {
+                "ts": lr["ts"], "ok": lr["ok"], "used": lr["used"],
+                "skipped": lr["skipped"], "total": lr["total"],
+            }
+        _save_json(rs_path, st)
     return lr
 
 
@@ -1346,37 +1724,52 @@ def forget_slot(slot, runstate=None):
     Без чистки fired удалённый и заново добавленный слот на то же время
     сегодня уже не сработал бы — снаружи это выглядело как поломка.
     """
-    st = read_runstate(runstate)
-    changed = st.get("slot_results", {}).pop(slot, None) is not None
-    fired = st.get("fired") or {}
-    stale = [k for k in fired if k.endswith(" " + slot)]
-    for k in stale:
-        fired.pop(k, None)
-    if stale:
-        changed = True
-    if changed:
-        write_runstate(st, runstate)
+    slot = normalize_slot(slot)
+    if not slot:
+        return False
+    rs_path = runstate or RUNSTATE
+    with _runstate_lock(rs_path):
+        st = read_runstate(rs_path)
+        sr = st.get("slot_results")
+        changed = isinstance(sr, dict) and sr.pop(slot, None) is not None
+        fired = st.get("fired")
+        if not isinstance(fired, dict):
+            fired = {}
+        stale = [k for k in fired if k.endswith(" " + slot)]
+        for k in stale:
+            fired.pop(k, None)
+        if stale:
+            changed = True
+        if not changed:
+            return False
+        return _save_json(rs_path, st)
 
 
 def slot_fired(key, runstate=None):
     """True, если слот уже срабатывал (key = 'YYYY-MM-DD HH:MM')."""
-    return bool(read_runstate(runstate).get("fired", {}).get(key))
+    fired = read_runstate(runstate).get("fired")
+    if not isinstance(fired, dict):
+        return False
+    return bool(fired.get(key))
 
 
 def mark_slot(key, runstate=None):
-    """Отметить слот сработавшим — общий флаг для GUI и CLI."""
-    st = read_runstate(runstate)
-    fired = st.setdefault("fired", {})
-    fired[key] = datetime.datetime.now().isoformat(timespec="seconds")
-    if len(fired) > 400:                    # держим только свежие
-        for k in sorted(fired)[:len(fired) - 400]:
-            fired.pop(k, None)
-    write_runstate(st, runstate)
+    """Отметить слот сработавшим — общий флаг для GUI и CLI. True — записано."""
+    rs_path = runstate or RUNSTATE
+    with _runstate_lock(rs_path):
+        st = read_runstate(rs_path)
+        fired = st.get("fired")
+        if not isinstance(fired, dict):
+            fired = {}
+            st["fired"] = fired
+        fired[key] = datetime.datetime.now().isoformat(timespec="seconds")
+        if len(fired) > 400:                    # держим только свежие
+            for k in sorted(fired)[:len(fired) - 400]:
+                fired.pop(k, None)
+        return _save_json(rs_path, st)
 
 
-def selftest():
-    """Проверка окружения без записи эфирного файла: ffmpeg/ffprobe, сеть, синтез.
-    Возвращает dict для машинного вывода (--selftest --json)."""
+def _selftest_impl(chain=None):
     checks = {}
     for name, tool in (("ffmpeg", FFMPEG), ("ffprobe", FFPROBE)):
         try:
@@ -1393,25 +1786,42 @@ def selftest():
         checks["network"] = False
         checks["network_err"] = str(e)[:160]
     try:
-        wav = synthesize(["Проверка синтеза речи."])
+        wav = synthesize(["Проверка синтеза речи."], chain)
         checks["synth"] = bool(wav and os.path.getsize(wav) > 0)
     except Exception as e:  # noqa
         checks["synth"] = False
         checks["synth_err"] = str(e)[:160]
-    checks["ok"] = all(checks.get(k) for k in ("ffmpeg", "ffprobe", "network", "synth"))
+    checks["ok"] = (all(checks.get(k) for k in ("ffmpeg", "ffprobe", "network", "synth"))
+                    and checks.get("sentences", 0) > 0)
     return checks
 
 
-def generate(out_file=None, chain=None, cfg=None):
-    """Единая точка входа для CLI и HTTP: применить настройки и сгенерировать файл."""
-    out_cfg, chain_cfg = apply_config(cfg if cfg is not None else load_config())
-    path = run(out_file or out_cfg, chain if chain is not None else chain_cfg)
+def selftest(chain=None):
+    """Проверка окружения без записи эфирного файла: ffmpeg/ffprobe, сеть, синтез.
+    chain — тестируемая цепочка (None → SYNTH_CHAIN). Возвращает dict для --json."""
+    tmp_start = len(_TMP_DIRS)
+    try:
+        return _selftest_impl(chain)
+    finally:
+        cleanup_tmp(tmp_start)
+
+
+def _run_result(out_file, chain):
+    """Запустить синтез с уже применёнными настройками и вернуть машинный итог."""
+    path = run(out_file, chain)
     return {
         "ok": True,
         "path": path,
         "size": os.path.getsize(path) if path and os.path.exists(path) else 0,
         "duration": duration(path) if path else None,
     }
+
+
+def generate(out_file=None, chain=None, cfg=None):
+    """Точка входа для внешних вызовов: применить настройки и сгенерировать файл."""
+    out_cfg, chain_cfg = apply_config(cfg if cfg is not None else load_config())
+    return _run_result(out_file or out_cfg,
+                       chain if chain is not None else chain_cfg)
 
 
 def cli(argv=None):
@@ -1425,7 +1835,20 @@ def cli(argv=None):
     if argv is None:
         argv = sys.argv[1:]
     if not argv:
-        return run()
+        # Прежнее поведение: сгенерировать файл по config.json. Важно вернуть
+        # код 0, а не путь (sys.exit(путь) давал код 1 и печатал путь в stderr).
+        cfg = load_config()
+        out_cfg, chain_cfg = apply_config(cfg)
+        try:
+            res = _run_result(out_cfg, chain_cfg)
+        except Exception as e:  # noqa
+            log("[ошибка] %s" % e)
+            record_run(False, None, str(e))
+            print("Ошибка: %s" % e, file=sys.stderr)
+            return 1
+        record_run(True, res.get("path"), None)
+        print("Готово: %s" % res["path"])
+        return 0
 
     ap = argparse.ArgumentParser(
         prog="weather.py",
@@ -1448,23 +1871,35 @@ def cli(argv=None):
                          "и повтор того же слота будет заблокирован")
     args = ap.parse_args(argv)
 
+    if args.config is not None and not os.path.isfile(args.config):
+        msg = "Файл настроек не найден: %s" % args.config
+        if args.json:
+            print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False))
+        else:
+            print(msg, file=sys.stderr)
+        return 2
+
+    # Сначала config, затем CLI-overrides: иначе --voice/--piper-model
+    # перетирались значениями из config.json.
     cfg = load_config(args.config)
+    out_cfg, chain_cfg = apply_config(cfg)
     if args.chain:
         SYNTH_CHAIN = [s.strip() for s in args.chain.split(",") if s.strip()]
+        chain_cfg = SYNTH_CHAIN
     if args.voice:
         VOICE = args.voice
         EDGE_VOICES = [VOICE] + [v for v in EDGE_VOICES if v != VOICE]
     if args.piper_model:
         PIPER_MODEL = args.piper_model
-    out_cfg, chain_cfg = apply_config(cfg)
     if args.out:
         out_cfg = args.out
 
     if args.show_config:
-        print(json.dumps(config_view(), ensure_ascii=False, indent=2))
+        print(json.dumps(config_view(out_cfg, chain_cfg),
+                         ensure_ascii=False, indent=2))
         return 0
     if args.selftest:
-        res = selftest()
+        res = selftest() if chain_cfg is None else selftest(chain_cfg)
         if args.json:
             print(json.dumps(res, ensure_ascii=False))
         else:
@@ -1477,34 +1912,46 @@ def cli(argv=None):
 
     # --slot: запуск по расписанию. Отмечаем слот ДО старта, чтобы повторный
     # запуск в ту же минуту (второй планировщик, ручной пуск) не дублировал эфир.
-    slot_key = None
+    slot = None
     # Именно `is not None`: `--slot ""` даёт пустую строку, а она falsy —
     # с `if args.slot` пустой слот молча превращался в запуск без отметки,
     # и защита от двойного выхода в эфир не включалась.
     if args.slot is not None:
-        if not valid_slot(args.slot):
+        slot = normalize_slot(args.slot)
+        if slot is None:
             msg = "Некорректное время слота: %r (ожидается HH:MM)" % args.slot
-            print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False)
-                  if args.json else msg, file=sys.stderr)
+            if args.json:
+                print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False))
+            else:
+                print(msg, file=sys.stderr)
             return 2
-        slot_key = "%s %s" % (datetime.datetime.now().strftime("%Y-%m-%d"), args.slot)
+        slot_key = "%s %s" % (datetime.datetime.now().strftime("%Y-%m-%d"), slot)
         if slot_fired(slot_key):
-            msg = "Слот %s уже отработал — пропускаю" % args.slot
-            print(json.dumps({"ok": False, "skipped_slot": args.slot},
+            msg = "Слот %s уже отработал — пропускаю" % slot
+            print(json.dumps({"ok": False, "skipped_slot": slot},
                              ensure_ascii=False) if args.json else msg)
             return 0
-        mark_slot(slot_key)
+        if not mark_slot(slot_key):
+            msg = ("Не удалось отметить слот %s: runstate недоступен — "
+                   "запуск отменён, чтобы не допустить дубля" % slot)
+            log("[слот] " + msg)
+            if args.json:
+                print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False))
+            else:
+                print(msg, file=sys.stderr)
+            return 1
 
     try:
-        res = generate(out_cfg, SYNTH_CHAIN if args.chain else chain_cfg, cfg=None)
+        res = _run_result(out_cfg, chain_cfg)
     except Exception as e:  # noqa
-        record_run(False, None, str(e), args.slot)
+        log("[ошибка] %s" % e)
+        record_run(False, None, str(e), slot)
         if args.json:
             print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False))
         else:
             print("Ошибка: %s" % e, file=sys.stderr)
         return 1
-    record_run(True, res.get("path"), None, args.slot)
+    record_run(True, res.get("path"), None, slot)
     if args.json:
         print(json.dumps(res, ensure_ascii=False))
     else:

@@ -204,6 +204,85 @@ DEFAULTS = {
     "schedule": [],
 }
 
+# Если синтез не успел начаться в минуту слота (окно открыто в :50, движок
+# занят ручным запуском), догоняем слот в пределах этого окна.
+SLOT_GRACE_SECONDS = 120
+
+
+def _sanitize_cfg(data):
+    """Валидный JSON с полями не того типа не должен ронять окно.
+
+    Структуру config.json правит GUI, но пользователь/старая версия/Блокнот
+    могли оставить строку вместо списка или число вместо пути. Приводим
+    известные поля к безопасному виду, сохраняя остальные ключи.
+    """
+    base = json.loads(json.dumps(DEFAULTS))
+    if not isinstance(data, dict):
+        return base
+    out = dict(data)
+    for key, default in base.items():
+        out.setdefault(key, default)
+    if not isinstance(out.get("out_file"), str):
+        out["out_file"] = base["out_file"]
+
+    items = []
+    if isinstance(out.get("synth"), list):
+        for src in out["synth"]:
+            if not isinstance(src, dict):
+                continue
+            name = src.get("name")
+            if not isinstance(name, str) or name not in SYNTH_NAMES:
+                continue
+            enabled = src.get("enabled")
+            if isinstance(enabled, bool):
+                en = enabled
+            elif isinstance(enabled, int) and enabled in (0, 1):
+                en = bool(enabled)
+            else:
+                en = True
+            voice = src.get("voice")
+            volume = src.get("volume", 100)
+            if isinstance(volume, bool):
+                volume = 100
+            items.append({
+                "name": name,
+                "enabled": en,
+                "voice": voice if isinstance(voice, str) else "",
+                "volume": weather.clamp_volume(volume),
+            })
+    uniq, seen = [], set()
+    for item in items:
+        if item["name"] in seen:
+            continue
+        seen.add(item["name"])
+        uniq.append(item)
+    for default in base["synth"]:
+        if default["name"] not in seen:
+            uniq.append(json.loads(json.dumps(default)))
+    out["synth"] = uniq
+
+    sched = []
+    used_times = set()
+    if isinstance(out.get("schedule"), list):
+        for src in out["schedule"]:
+            if isinstance(src, dict):
+                t, en = src.get("time"), src.get("enabled", True)
+            else:
+                t, en = src, True
+            nt = weather.normalize_slot(t)
+            if not nt or nt in used_times:
+                continue
+            used_times.add(nt)
+            if isinstance(en, bool):
+                en_ok = en
+            elif isinstance(en, int) and en in (0, 1):
+                en_ok = bool(en)
+            else:
+                en_ok = True
+            sched.append({"time": nt, "enabled": en_ok})
+    out["schedule"] = sched
+    return out
+
 
 # ================================================================ worker
 class Worker(QThread):
@@ -222,8 +301,12 @@ class Worker(QThread):
             path = weather.run(out_file=self.out_file, chain=self.chain)
             self.done.emit(path)
         except weather.Cancelled:
+            weather.log("[отмена] Прервано оператором")
             self.fail.emit("Прервано оператором")
         except Exception as e:  # noqa
+            # Причину сбоя обязательно пишем в weather.log: после перезапуска
+            # окна она должна остаться в журнале, а не только в runstate.
+            weather.log("[ошибка] %s" % e)
             self.fail.emit(str(e))
 
 
@@ -384,7 +467,9 @@ class Window(QWidget):
         self.cfg = self.load_cfg()
         self.worker = None
         self._fired_slot = None
-        self._cancelling = False   # отмена уже обработана в cancel_run
+        self._cancelling = False   # отмена запрошена, ждём завершения worker
+        self._close_pending = False  # закрыть окно после остановки worker
+        self._last_output = None   # фактический путь последнего успешного файла
         self._progress_live = False  # принимать ли строки стадий от ядра
 
         self._build()
@@ -403,18 +488,23 @@ class Window(QWidget):
         self.timer.timeout.connect(self.check_schedule)
         self.timer.start(20000)          # раз в 20 с проверяем расписание
 
+        # Страховка от гонки «отмена до старта run()»: run() в начале сбрасывает
+        # CANCEL, поэтому, пока идёт отмена, повторяем request_cancel каждые 100 мс.
+        self._cancel_timer = QTimer(self)
+        self._cancel_timer.setInterval(100)
+        self._cancel_timer.timeout.connect(self._reassert_cancel)
+
     # -------------------------------------------------- конфиг
     def load_cfg(self):
         if os.path.exists(CONFIG):
             try:
-                with open(CONFIG, encoding="utf-8") as fh:
+                # utf-8-sig: Блокнот Windows может сохранить config с BOM.
+                with open(CONFIG, encoding="utf-8-sig") as fh:
                     data = json.load(fh)
-                for k, v in DEFAULTS.items():
-                    data.setdefault(k, v)
-                return data
+                return _sanitize_cfg(data)
             except Exception:  # noqa
                 pass
-        return json.loads(json.dumps(DEFAULTS))
+        return _sanitize_cfg({})
 
     def save_cfg(self):
         self.cfg["out_file"] = self.out_edit.text()
@@ -803,7 +893,9 @@ class Window(QWidget):
             return "neutral", "Файл ещё не создан"
         when = lr.get("when", "")
         if not lr.get("ok"):
-            return "error", "%s · файл не создан" % when
+            err = (lr.get("err") or "").strip()
+            tail = (" · " + err[:100]) if err else ""
+            return "error", "%s · файл не создан%s" % (when, tail)
         size = lr.get("size", 0)
         sz = " · %.1f МБ" % (size / 1048576.0) if size else ""
         total = lr.get("total", 0)
@@ -878,7 +970,7 @@ class Window(QWidget):
         self.status_icon.setPixmap(
             lamp_pixmap(style.color(COLOR_KEY.get(kind, "NEUTRAL"))))
         self.status_text.setText(shown)
-        self.status_text.setToolTip("")
+        self.status_text.setToolTip("" if kind == "success" else text)
         self.status_text.setProperty("state", kind)
         repolish(self.status_text)
         self.status_icon.setVisible(True)
@@ -902,16 +994,28 @@ class Window(QWidget):
             self.out_edit.setToolTip(p)
             self.out_edit.setCursorPosition(0)
 
+    def _resolved_output_path(self):
+        """Фактический файл последнего выпуска: путь из поля, а если его нет —
+        сохранённый on_done(path). Нужен после fallback по недоступному пути."""
+        raw = self.out_edit.text()
+        p = raw if os.path.isabs(raw) else os.path.join(BASE, raw)
+        if os.path.isfile(p):
+            return p
+        if self._last_output and os.path.isfile(self._last_output):
+            return self._last_output
+        return p
+
     def open_folder(self):
-        d = os.path.dirname(self.out_edit.text()) or BASE
+        p = self._resolved_output_path()
+        d = os.path.dirname(p) or BASE
+        if not os.path.isdir(d) and self._last_output:
+            d = os.path.dirname(self._last_output) or BASE
         if os.path.isdir(d):
             QDesktopServices.openUrl(QUrl.fromLocalFile(d))
 
     def play_file(self):
         """Открыть готовый файл в системном плеере (проверить результат)."""
-        p = self.out_edit.text()
-        if not os.path.isabs(p):
-            p = os.path.join(BASE, p)
+        p = self._resolved_output_path()
         if os.path.isfile(p):
             QDesktopServices.openUrl(QUrl.fromLocalFile(p))
         else:
@@ -936,6 +1040,7 @@ class Window(QWidget):
         self.sched.setFixedHeight(h)
 
     def add_sched_row(self, time_str, enabled=True, touch=True):
+        time_str = weather.normalize_slot(time_str) or str(time_str)
         it = QListWidgetItem()
         row = SchedRow(time_str, enabled)
         it.setSizeHint(QSize(0, ROW_H))
@@ -963,8 +1068,11 @@ class Window(QWidget):
             self._touch()
 
     def add_time_str(self, t):
-        if not self._valid_time(t):
-            QMessageBox.warning(self, "Расписание", "Некорректное время: %s" % t)
+        raw = t
+        t = weather.normalize_slot(t)
+        if t is None:
+            QMessageBox.warning(self, "Расписание",
+                                "Некорректное время: %s" % raw)
             return
         if t in [self._sched_row(i).time_str for i in range(self.sched.count())]:
             QMessageBox.information(self, "Расписание", "Время %s уже добавлено." % t)
@@ -994,6 +1102,17 @@ class Window(QWidget):
         иначе все будущие строки показывали одно и то же «через N мин».
         """
         res = (weather.read_runstate().get("slot_results") or {}).get(row.time_str)
+        if isinstance(res, dict):
+            # slot_results хранится без даты в ключе: вчерашний «ок» не должен
+            # выглядеть сегодняшним результатом слота.
+            try:
+                if datetime.datetime.fromisoformat(
+                        str(res.get("ts", ""))).date() != datetime.date.today():
+                    res = None
+            except (TypeError, ValueError):
+                res = None
+        else:
+            res = None
         if not row.enabled():
             return "neutral", "выключен"
         if res:
@@ -1051,8 +1170,11 @@ class Window(QWidget):
 
     def run_now(self, slot=None):
         """Запустить синтез. True — стартовали, False — не смогли."""
+        if self._cancelling or self._close_pending or self._progress_live:
+            return False
         if self.worker and self.worker.isRunning():
             return False
+        self._cancelling = False
         chain = self.active_chain()
         if not chain:
             QMessageBox.warning(self, "Синтезаторы", "Не включён ни один синтезатор.")
@@ -1085,33 +1207,68 @@ class Window(QWidget):
 
     def run_or_cancel(self):
         """Главная кнопка: запуск, а во время работы — прерывание."""
-        if self.worker and self.worker.isRunning():
+        if self._cancelling or self._close_pending:
+            return
+        if self.worker and (self.worker.isRunning() or self._progress_live):
             self.cancel_run()
         else:
             self.run_now()
 
+    def _begin_cancel(self):
+        """Запросить кооперативную остановку; результат придёт в on_fail/on_done.
+
+        Никакого QThread.terminate(): на PySide6/Python он даёт SIGSEGV.
+        Остановка ждёт, пока worker дойдёт до проверки CANCEL (Edge/gTTS/Piper
+        и сеть теперь проверяют её сами).
+        """
+        self._cancelling = True
+        self._progress_live = False
+        weather.PROGRESS_HOOK = None
+        weather.request_cancel()
+        self._cancel_timer.start()
+        self.append_log("Останавливаю синтез…")
+        self.status_text.setText("Идёт запись · Останавливаю…")
+        self.bar.setFormat("Останавливаю…")
+        self.btn_run.setText("Останавливаю…")
+        self.btn_run.setToolTip("Остановка…")
+        repolish(self.btn_run)
+        repolish(self.status_text)
+
+    def _maybe_close_pending(self):
+        if self._close_pending:
+            self._close_pending = False
+            QTimer.singleShot(0, self.close)
+
     def cancel_run(self):
-        if not (self.worker and self.worker.isRunning()):
+        if not (self.worker and self.worker.isRunning()) or self._cancelling:
             return
         if QMessageBox.question(self, "Прервать синтез",
                                 "Прервать синтез? Файл не будет создан."
                                 ) != QMessageBox.Yes:
             return
-        # Кооперативно: флаг в weather, поток сам выйдет между этапами.
-        # terminate() только как крайняя мера, если за 5 с не отозвался.
-        self._cancelling = True
+        # Пока диалог был открыт, синтез мог завершиться и записать успех.
+        # Не отменяем уже готовый файл — иначе статус скажет «не создан»,
+        # хотя файл на диске есть.
+        if not (self.worker and self.worker.isRunning()):
+            return
+        self._begin_cancel()
+
+    def _reassert_cancel(self):
+        if self._cancelling and self.worker is not None:
+            weather.request_cancel()
+
+    def _finish_cancel(self):
+        self._cancel_timer.stop()
+        self._cancelling = False
         self._progress_live = False
+        weather.LOG_HOOK = None
         weather.PROGRESS_HOOK = None
-        weather.request_cancel()
-        if not self.worker.wait(5000):
-            self.append_log("Не отозвался за 5 с — жёсткое прерывание")
-            self.worker.terminate()
-            self.worker.wait(2000)
-        self.append_log("Прервано оператором")
-        self.set_progress("error", 0, "Прервано")
-        self._record_run(False, None, "Прервано оператором", slot=self._fired_slot)
         self._set_busy(False)
+        self.set_progress("error", 0, "Прервано")
+        self.append_log("Прервано оператором")
+        self._record_run(False, None, "Прервано оператором", slot=self._fired_slot)
         self._update_schedule_status()
+        self._maybe_close_pending()
 
     def set_progress(self, state, value, text):
         self.bar.setProperty("state", state if state in ("work", "success", "warning", "error") else "")
@@ -1160,6 +1317,9 @@ class Window(QWidget):
         repolish(self.status_text)
 
     def on_done(self, path):
+        self._cancel_timer.stop()
+        self._cancelling = False
+        self._last_output = path
         self._set_busy(False)
         self._progress_live = False
         weather.LOG_HOOK = None      # поток отработал — не держим ссылку на него
@@ -1170,15 +1330,17 @@ class Window(QWidget):
         self.append_log("Готово: %s" % path)
         self._record_run(True, path, slot=self._fired_slot)
         self._update_schedule_status()
+        self._maybe_close_pending()
 
     def on_fail(self, err):
+        self._cancel_timer.stop()
         weather.LOG_HOOK = None
         weather.PROGRESS_HOOK = None
         self._progress_live = False
         if self._cancelling:
-            # Прерывание уже записано в cancel_run: второй исход не пишем
-            # и не переводим прогресс из «Прервано» в «Ошибка».
-            self._cancelling = False
+            # Отмена запрошена пользователем: фиксируем ровно один исход
+            # «Прервано оператором» здесь, а не в момент нажатия кнопки.
+            self._finish_cancel()
             return
         self._set_busy(False)
         self.set_progress("error", 0, "Ошибка")
@@ -1186,26 +1348,80 @@ class Window(QWidget):
         self._record_run(False, None, err, slot=self._fired_slot)
         self.log_box.setChecked(True)
         self._update_schedule_status()
+        self._maybe_close_pending()
 
     # -------------------------------------------------- расписание (таймер)
     def check_schedule(self):
         self._update_schedule_status()
+        # Внешний запуск из планировщика пишет общий runstate. Пока GUI свободен,
+        # подтягиваем его last_run в карточку/статус (иначе до перезапуска окна
+        # висел старый «Последний выпуск»).
+        if not self._progress_live and not self._cancelling and not self._close_pending:
+            self._refresh_status()
         now = datetime.datetime.now()
-        key = now.strftime("%Y-%m-%d %H:%M")
+        grace = datetime.timedelta(seconds=SLOT_GRACE_SECONDS)
         for i in range(self.sched.count()):
             row = self._sched_row(i)
-            if row and row.enabled() and row.time_str == now.strftime("%H:%M") \
-                    and not weather.slot_fired(key):
-                # Отметку ставим ТОЛЬКО если синтез реально стартовал: раньше
-                # mark_slot шёл первым, и занятый движок «съедал» слот навсегда.
-                self.append_log("Расписание: %s" % key)
-                if self.run_now(slot=row.time_str):
-                    weather.mark_slot(key)
-                else:
-                    self.append_log("Расписание: %s — движок занят, слот не отмечен" % key)
+            if not (row and row.enabled()):
+                continue
+            slot = weather.normalize_slot(row.time_str)
+            if slot is None:
+                continue
+            hh, mm = (int(x) for x in slot.split(":"))
+            slot_dt = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+            # Догоняем слот в пределах grace: окно могло стартовать в :50,
+            # а ручной синтез — занять минуту слота.
+            if slot_dt > now or now - slot_dt > grace:
+                continue
+            key = "%s %s" % (slot_dt.strftime("%Y-%m-%d"), slot)
+            if weather.slot_fired(key):
+                continue
+            if not self.active_chain():
+                self.append_log("Расписание: %s — нет включённых синтезаторов, "
+                                "слот не отмечен" % key)
                 break
+            # Отметку ставим ТОЛЬКО если синтез реально стартовал: раньше
+            # mark_slot шёл первым, и занятый движок «съедал» слот навсегда.
+            self.append_log("Расписание: %s" % key)
+            if self.run_now(slot=slot):
+                if not weather.mark_slot(key):
+                    self.append_log("Расписание: %s — не удалось записать "
+                                    "runstate, слот может повториться" % key)
+            else:
+                self.append_log("Расписание: %s — движок занят, слот не отмечен" % key)
+            break
 
     def closeEvent(self, e):
+        # Не уничтожаем работающий QThread: это даёт SIGABRT. Сначала
+        # спрашиваем и просим кооперативную отмену, закрываемся после сигнала
+        # on_fail/on_done через _maybe_close_pending().
+        if self._close_pending:
+            e.ignore()
+            return
+        if self._cancelling:
+            # Отмена уже запрошена; дождёмся on_fail/on_done, чтобы исход и
+            # runstate были записаны до закрытия окна.
+            self._close_pending = True
+            e.ignore()
+            return
+        if (self.worker and self.worker.isRunning()) or self._progress_live:
+            if self.worker and self.worker.isRunning():
+                if QMessageBox.question(self, "Закрыть программу",
+                                        "Идёт синтез. Прервать и закрыть?") \
+                        != QMessageBox.Yes:
+                    e.ignore()
+                    return
+                if self.worker and self.worker.isRunning():
+                    self._close_pending = True
+                    self._begin_cancel()
+                    e.ignore()
+                    return
+            # Воркер уже завершился, но его on_done/on_fail ещё в очереди:
+            # дадим сигналу обработаться и закроемся из него.
+            if self._progress_live:
+                self._close_pending = True
+                e.ignore()
+                return
         try:
             self.save_cfg()
         except Exception:  # noqa
