@@ -14,8 +14,10 @@ rem    1. обновляет рабочую копию на ЛОКАЛЬНОМ �
 rem       frozen-сборку нельзя запускать прямо с диска D: — падает загрузчик);
 rem    2. вызывает WeatherCast-73.76.exe --run --slot HH:MM — тот же exe, что
 rem       и в окне: в консольном режиме окна не открывает;
-rem    3. возвращает config.json / runstate.json / ПОГОДА.wav / weather.log
-rem       обратно в сборку.
+rem    3. возвращает ТОЛЬКО пользовательские данные (config.json /
+rem       runstate.json / ПОГОДА.wav / weather.log) обратно в сборку.
+rem       Программные файлы не копируются обратно: иначе автообновление
+rem       локальной копии и robocopy начали бы перетирать друг друга.
 rem
 rem  Повторный запуск того же слота в ту же минуту безопасен: слот отмечается
 rem  в runstate.json ДО старта, поэтому второй вызов ничего не делает
@@ -52,7 +54,18 @@ echo.
 
 rem [1/3] Обновляю рабочую копию. /XO — не трогаем то, что в рабочей копии
 rem новее: свежие config.json и runstate.json остаются на месте.
-robocopy "%SRC%" "%DST%" /E /XO /NFL /NDL /NJH /NJS /NP /R:1 /W:1 >nul
+rem Если в локальной копии уже есть состояние автообновления (.update\state.json),
+rem программные файлы из D: не копируем: иначе сборка D: перетрёт автообновлённую
+rem версию и может попасть под замену helper-а. Копируем только пользовательские
+rem данные. Для принудительной синхронизации сборки: set WC_FORCE_SYNC=1.
+set "AUTOUPD="
+if exist "%DST%\.update\state.json" set "AUTOUPD=1"
+if "%WC_FORCE_SYNC%"=="1" set "AUTOUPD="
+if defined AUTOUPD (
+  robocopy "%SRC%" "%DST%" /E /XO /XD _internal .update .backup /XF update.log .synthesis.lock .gui.lock runstate.json.lock config.json.lock WeatherCast-73.76.exe WeatherCastUpdater.exe VERSION ВЕРСИЯ.txt ЗАПУСК_ПРОГРАММЫ.bat ДИАГНОСТИКА.bat ПОГОДА_ПО_РАСПИСАНИЮ.bat /NFL /NDL /NJH /NJS /NP /R:1 /W:1 >nul
+) else (
+  robocopy "%SRC%" "%DST%" /E /XO /XD .update .backup /XF update.log .synthesis.lock .gui.lock runstate.json.lock config.json.lock /NFL /NDL /NJH /NJS /NP /R:1 /W:1 >nul
+)
 if errorlevel 8 (
   echo  [1/3] ОШИБКА копирования. Проверьте доступ к диску D:.
   exit /b 1
@@ -65,8 +78,8 @@ start /wait "" "%DST%\WeatherCast-73.76.exe" --run --slot %SLOT%
 set RC=%ERRORLEVEL%
 echo  [2/3] выпуск завершён, код %RC%
 
-rem [3/3] Возвращаю изменения и новые файлы в сборку.
-robocopy "%DST%" "%SRC%" /E /XO /NFL /NDL /NJH /NJS /NP /R:1 /W:1 >nul
+rem [3/3] Возвращаю пользовательские данные в сборку (не программу).
+robocopy "%DST%" "%SRC%" /E /XO /XD _internal .update .backup /XF update.log runstate.json.lock config.json.lock .synthesis.lock .gui.lock WeatherCast-73.76.exe WeatherCastUpdater.exe VERSION ВЕРСИЯ.txt ЗАПУСК_ПРОГРАММЫ.bat ДИАГНОСТИКА.bat ПОГОДА_ПО_РАСПИСАНИЮ.bat /NFL /NDL /NJH /NJS /NP /R:1 /W:1 >nul
 if errorlevel 8 (
   echo  [3/3] ВНИМАНИЕ: часть файлов не скопировалась обратно.
 ) else (

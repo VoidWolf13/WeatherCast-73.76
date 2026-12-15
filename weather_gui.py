@@ -21,6 +21,8 @@
 import os
 import sys
 import json
+import time
+import hashlib
 import datetime
 
 from PySide6.QtCore import Qt, QThread, Signal, QTimer, QUrl, QSize, QRectF
@@ -42,6 +44,8 @@ sys.path.insert(0, BASE)
 
 import weather  # noqa: E402
 import style    # noqa: E402
+import updater  # noqa: E402
+import applock  # noqa: E402
 
 CONFIG = os.path.join(BASE, "config.json")
 EDGE_VOICES = ["ru-RU-DmitryNeural", "ru-RU-SvetlanaNeural"]
@@ -196,6 +200,7 @@ class MinuteSpin(QSpinBox):
 
 DEFAULTS = {
     "out_file": os.path.join(BASE, "ПОГОДА.wav"),
+    "auto_update": True,
     "synth": [
         {"name": "Edge TTS", "enabled": True, "voice": EDGE_VOICES[0], "volume": 100},
         {"name": "gTTS", "enabled": True, "voice": "", "volume": 100},
@@ -224,6 +229,13 @@ def _sanitize_cfg(data):
         out.setdefault(key, default)
     if not isinstance(out.get("out_file"), str):
         out["out_file"] = base["out_file"]
+    au = out.get("auto_update")
+    if isinstance(au, bool):
+        out["auto_update"] = au
+    elif isinstance(au, int) and au in (0, 1):
+        out["auto_update"] = bool(au)
+    else:
+        out["auto_update"] = True
 
     items = []
     if isinstance(out.get("synth"), list):
@@ -472,6 +484,23 @@ class Window(QWidget):
         self._last_output = None   # фактический путь последнего успешного файла
         self._progress_live = False  # принимать ли строки стадий от ядра
 
+        # Автообновление: фоновый helper пишет .update/state.json; GUI только
+        # читает состояние и в безопасный момент запускает замену + перезапуск.
+        self._update_restarting = False
+        self._update_apply_pending = False
+        self._update_proc = None
+        self._update_temp = None
+        self._update_ready = None
+        self._update_apply_version = None
+        self._update_apply_deadline = 0.0
+        self._update_check_proc = None
+        self._update_log_sig = None
+        self._update_wait_logged = None
+        self._update_helper_missing_logged = False
+        self._update_apply_backoff_until = 0.0
+        self._update_check_temp = None
+        self._update_ro_logged = False
+
         self._build()
         self._apply_cfg()
         self._refresh_status()
@@ -494,6 +523,25 @@ class Window(QWidget):
         self._cancel_timer.setInterval(100)
         self._cancel_timer.timeout.connect(self._reassert_cancel)
 
+        # Автообновление: опрос state.json и периодическая проверка.
+        self._update_poll_timer = QTimer(self)
+        self._update_poll_timer.setInterval(5000)
+        self._update_poll_timer.timeout.connect(self._poll_update)
+        self._update_poll_timer.start()
+
+        self._update_check_timer = QTimer(self)
+        self._update_check_timer.setInterval(15 * 60 * 1000)
+        self._update_check_timer.timeout.connect(self._periodic_update_check)
+        self._update_check_timer.start()
+
+        self._update_apply_timer = QTimer(self)
+        self._update_apply_timer.setInterval(100)
+        self._update_apply_timer.timeout.connect(self._poll_update_apply)
+
+        # Не запускаем сеть в первую секунду после старта: окно должно
+        # появиться и быть готовым к работе, даже если GitHub недоступен.
+        QTimer.singleShot(30000, self._startup_update_check)
+
     # -------------------------------------------------- конфиг
     def load_cfg(self):
         if os.path.exists(CONFIG):
@@ -508,6 +556,7 @@ class Window(QWidget):
 
     def save_cfg(self):
         self.cfg["out_file"] = self.out_edit.text()
+        self.cfg["auto_update"] = self.chk_auto.isChecked()
         self.cfg["synth"] = [
             {"name": r.name,
              "enabled": r.check.isChecked(),
@@ -589,8 +638,20 @@ class Window(QWidget):
         self.ver_chip.setFont(vf)
         self.ver_chip.setProperty("state", "version")
         repolish(self.ver_chip)
+        self.chk_auto = QCheckBox("Автообновление")
+        self.chk_auto.setChecked(bool(self.cfg.get("auto_update", True)))
+        self.chk_auto.setToolTip("Проверять GitHub и автоматически ставить "
+                                 "новые версии в безопасное время")
+        self.chk_auto.toggled.connect(self._on_auto_update_toggled)
+        self.btn_update = QPushButton("Обновления")
+        self.btn_update.setObjectName("update")
+        self.btn_update.setFixedHeight(24)
+        self.btn_update.setToolTip("Проверить обновления")
+        self.btn_update.clicked.connect(self._on_update_clicked)
         hh.addWidget(self.app_title)
         hh.addStretch(1)
+        hh.addWidget(self.chk_auto)
+        hh.addWidget(self.btn_update)
         hh.addWidget(self.ver_chip)
         root.addWidget(head)
 
@@ -1164,13 +1225,431 @@ class Window(QWidget):
                 sub = "завтра, " + sub
             self._card_set(self.card_next, next_cand.strftime("%H:%M"), sub, "info")
 
+    # -------------------------------------------------- автообновление
+    def _auto_update_allowed(self):
+        """Автопроверка/автоустановка включены (ручная кнопка работает всегда)."""
+        return (bool(self.cfg.get("auto_update", True))
+                and not os.environ.get("WEATHERCAST_NO_AUTO_UPDATE"))
+
+    def _read_update_state(self):
+        try:
+            return updater.read_state(BASE)
+        except Exception:  # noqa
+            return {}
+
+    def _update_check_alive(self):
+        return (self._update_check_proc is not None
+                and self._update_check_proc.poll() is None)
+
+    @staticmethod
+    def _applying_fresh(st):
+        # Helper может легально ждать .synthesis.lock до LOCK_WAIT_S (900 с)
+        # и затем boot-маркер до 30 с; TTL должен быть больше этой суммы,
+        # иначе GUI запустит второй helper поверх первого.
+        try:
+            # Реальный максимум helper-а: 2×pre-lock (5+5) + wait_pid (60) +
+            # boot (30) + замена; TTL 300 с — с запасом. Если helper убит,
+            # applying старше TTL не должен блокировать восстановление.
+            return bool(st.get("applying")
+                        and time.time() - float(st.get("applying_at") or 0)
+                        < updater.APPLY_TTL_S)
+        except (TypeError, ValueError):
+            return False
+
+    @staticmethod
+    def _staged_newer(st):
+        v = st.get("staged_version") or ""
+        return v if (v and updater.is_newer(v, weather.VERSION)) else ""
+
+    def _update_wait_reason(self):
+        """Почему сейчас нельзя перезапускаться для обновления ('' — можно)."""
+        if self._update_restarting or self._update_apply_pending:
+            return "обновление уже устанавливается"
+        if self._close_pending or self._cancelling:
+            return "окно закрывается"
+        if self.worker and self.worker.isRunning():
+            return "идёт синтез"
+        if self._progress_live:
+            return "идёт синтез"
+        if QApplication.activeModalWidget() is not None:
+            return "открыт диалог"
+        if updater.synthesis_busy(BASE):
+            return "идёт синтез в другом процессе"
+        if updater.check_busy(BASE):
+            return "идёт проверка/загрузка обновления"
+        now = datetime.datetime.now()
+        grace = datetime.timedelta(seconds=SLOT_GRACE_SECONDS)
+        for i in range(self.sched.count()):
+            row = self._sched_row(i)
+            if not (row and row.enabled()):
+                continue
+            slot = weather.normalize_slot(row.time_str)
+            if slot is None:
+                continue
+            hh, mm = (int(x) for x in slot.split(":"))
+            slot_dt = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+            if slot_dt <= now <= slot_dt + grace:
+                return "идёт окно слота %s" % slot
+            next_dt = slot_dt if slot_dt > now else slot_dt + datetime.timedelta(days=1)
+            if 0 < (next_dt - now).total_seconds() <= updater.SAFE_WINDOW_S:
+                return "скоро слот %s" % slot
+        return ""
+
+    def _log_update_wait(self, version):
+        reason = self._update_wait_reason()
+        if not reason:
+            return
+        key = (version, reason)
+        if key == self._update_wait_logged:
+            return
+        self._update_wait_logged = key
+        self.append_log("Обновление %s установлю позже: %s" % (version, reason))
+
+    def _maybe_auto_check(self):
+        if not self._auto_update_allowed():
+            return
+        if not weather._dir_writable(BASE):
+            if not self._update_ro_logged:
+                self.append_log("Автообновление недоступно: нет прав на запись "
+                                "в папку программы")
+                self._update_ro_logged = True
+            return
+        if self._update_restarting or self._update_apply_pending:
+            return
+        if self._update_check_proc is not None and self._update_check_proc.poll() is None:
+            return
+        st = self._read_update_state()
+        try:
+            last = float(st.get("last_check") or 0)
+        except (TypeError, ValueError):
+            last = 0.0
+        if last and time.time() - last < updater.CHECK_INTERVAL_S:
+            return
+        # Не начинаем даже фоновую загрузку 380 МБ посреди синтеза и рядом
+        # со слотом: Edge TTS не должен конкурировать с обновлением за сеть.
+        if self._update_wait_reason():
+            return
+        self._launch_update_check(force=False)
+
+    def _startup_update_check(self):
+        self._poll_update()
+        self._maybe_auto_check()
+
+    def _periodic_update_check(self):
+        self._maybe_auto_check()
+
+    def _launch_update_check(self, force=False):
+        if self._update_restarting or self._update_apply_pending:
+            return False
+        if not force and not self._auto_update_allowed():
+            return False
+        loc = updater.location_problem(BASE)
+        if loc:
+            if not self._update_ro_logged:
+                self.append_log("Автообновление недоступно: %s" % loc)
+                self._update_ro_logged = True
+            return False
+        if not weather._dir_writable(BASE):
+            if not self._update_ro_logged:
+                self.append_log("Автообновление недоступно: нет прав на запись "
+                                "в папку программы")
+                self._update_ro_logged = True
+            return False
+        self._update_ro_logged = False
+        if self._update_check_proc is not None and self._update_check_proc.poll() is None:
+            if force:
+                self.append_log("Проверка обновлений уже идёт…")
+            return False
+        try:
+            cmd, td = updater.prepare_helper(BASE)
+            args = ["--check-stage", "--target", BASE,
+                    "--current-version", weather.VERSION,
+                    "--log", updater.log_path(BASE)]
+            if force:
+                args.append("--force")
+            proc = updater.start_helper(cmd, td, args, no_window=True)
+        except Exception as e:  # noqa
+            if not self._update_helper_missing_logged:
+                self.append_log("Автообновление: %s" % e)
+                self._update_helper_missing_logged = True
+            return False
+        self._update_helper_missing_logged = False
+        self._update_check_proc = proc
+        self._update_check_temp = td
+        self.append_log("Проверяю обновления…")
+        return True
+
+    def _render_update_state(self, st):
+        if not hasattr(self, "btn_update"):
+            return
+        applied = bool(self._update_restarting or self._update_apply_pending
+                       or self._applying_fresh(st))
+        staged = self._staged_newer(st)
+        latest = st.get("latest_version") or ""
+        err = st.get("last_error") or ""
+        failed = bool(staged and updater.failed_recent(st, staged))
+        text, tip, state = "Обновления", "", ""
+        if applied:
+            text = "Обновление…"
+            tip = "Идёт установка обновления и перезапуск"
+            state = "work"
+        elif staged:
+            if failed:
+                text = "Повторить %s" % staged
+                tip = ("Прошлая попытка установки не удалась (%s). "
+                       "Нажмите, чтобы повторить вручную." % (err or "причина в журнале"))
+                state = "warning"
+            else:
+                text = "Обновить до %s" % staged
+                tip = ("Обновление %s загружено и проверено. Установится "
+                       "автоматически, когда не идёт синтез и не близок слот."
+                       % staged)
+                state = "available"
+        elif latest and updater.is_newer(latest, weather.VERSION):
+            tip = "Доступно обновление %s." % latest
+            if err:
+                tip += " " + err
+        else:
+            tip = "Проверить обновления. Установлена версия %s." % weather.VERSION
+            if err:
+                tip += " " + err
+        if not self._auto_update_allowed() and self.cfg.get("auto_update", True):
+            tip += " Автообновление отключено настройкой окружения."
+        self.btn_update.setText(text)
+        self.btn_update.setToolTip(tip)
+        if self.btn_update.property("state") != state:
+            self.btn_update.setProperty("state", state)
+            repolish(self.btn_update)
+
+    def _notify_update_state(self, st):
+        if not st:
+            return
+        cur = weather.VERSION
+        staged = self._staged_newer(st)
+        latest = st.get("latest_version") or ""
+        err = st.get("last_error") or ""
+        failed = bool(staged and updater.failed_recent(st, staged))
+        sig = (cur, staged, latest, err, failed,
+               bool(self._update_restarting or self._update_apply_pending))
+        if sig == self._update_log_sig:
+            return
+        self._update_log_sig = sig
+        if self._update_restarting or self._update_apply_pending:
+            return
+        if staged:
+            if failed:
+                self.append_log("Обновление %s не установилось: %s"
+                                % (staged, err or "смотрите update.log"))
+            else:
+                self.append_log("Обновление %s загружено и проверено" % staged)
+        elif err:
+            self.append_log("Обновление: %s" % err)
+        elif latest and updater.is_newer(latest, cur):
+            self.append_log("Доступно обновление %s" % latest)
+
+    def _poll_update(self):
+        if self._update_restarting:
+            return
+        st = self._read_update_state()
+        self._render_update_state(st)
+        self._notify_update_state(st)
+        if not self._auto_update_allowed():
+            return
+        if self._update_apply_pending or self._applying_fresh(st):
+            return
+        if self._update_check_alive():
+            return
+        v = self._staged_newer(st)
+        if not v:
+            return
+        if updater.failed_recent(st, v):
+            return
+        if time.time() < self._update_apply_backoff_until:
+            return
+        if self._update_wait_reason():
+            self._log_update_wait(v)
+            return
+        if not updater.valid_stage(updater.stage_dir(BASE, v), v):
+            self.append_log("Подготовленное обновление %s повреждено; "
+                            "проверяю заново" % v)
+            try:
+                updater.update_state(BASE, staged_version="", staged_at=0.0,
+                                     last_error="staging повреждён",
+                                     last_error_at=time.time())
+            except Exception:  # noqa
+                pass
+            self._launch_update_check(force=True)
+            return
+        self._start_update_apply(v)
+
+    def _on_auto_update_toggled(self, checked):
+        self.cfg["auto_update"] = bool(checked)
+        self._touch()
+        if checked:
+            QTimer.singleShot(0, self._startup_update_check)
+
+    def _on_update_clicked(self):
+        if self._update_restarting or self._update_apply_pending:
+            self.append_log("Обновление уже устанавливается…")
+            return
+        st = self._read_update_state()
+        if self._applying_fresh(st):
+            self.append_log("Обновление уже устанавливается другим помощником…")
+            return
+        v = self._staged_newer(st)
+        if v and not updater.valid_stage(updater.stage_dir(BASE, v), v):
+            self.append_log("Подготовленное обновление %s повреждено; "
+                            "запускаю проверку заново" % v)
+            self._launch_update_check(force=True)
+            return
+        if v:
+            reason = self._update_wait_reason()
+            if reason:
+                self.append_log("Обновление %s установлю позже: %s" % (v, reason))
+                return
+            self._start_update_apply(v, manual=True)
+        else:
+            self._launch_update_check(force=True)
+
+    def _start_update_apply(self, version, manual=False):
+        if self._update_restarting or self._update_apply_pending:
+            return False
+        if self._update_check_alive():
+            return False
+        loc = updater.location_problem(BASE)
+        if loc:
+            if not self._update_ro_logged:
+                self.append_log("Автообновление недоступно: %s" % loc)
+                self._update_ro_logged = True
+            self._update_apply_backoff_until = time.time() + 60
+            return False
+        if not weather._dir_writable(BASE):
+            if not self._update_ro_logged:
+                self.append_log("Автообновление недоступно: нет прав на запись "
+                                "в папку программы")
+                self._update_ro_logged = True
+            self._update_apply_backoff_until = time.time() + 60
+            return False
+        reason = self._update_wait_reason()
+        if reason:
+            self.append_log("Обновление %s установлю позже: %s" % (version, reason))
+            return False
+        try:
+            self.save_cfg()
+            cmd, td = updater.prepare_helper(BASE)
+            ready = os.path.join(td, "ready.json")
+            args = ["--apply", "--target", BASE,
+                    "--stage", updater.stage_dir(BASE, version),
+                    "--new-version", version,
+                    "--old-version", weather.VERSION,
+                    "--wait-pid", str(os.getpid()),
+                    "--ready-file", ready,
+                    "--log", updater.log_path(BASE)]
+            proc = updater.start_helper(cmd, td, args, no_window=True)
+        except Exception as e:  # noqa
+            msg = "Не удалось запустить установку обновления: %s" % e
+            self.append_log(msg)
+            self._update_apply_backoff_until = time.time() + 60
+            # Подготовка/запуск helper-а не удались: автоповтор каждые 60 с
+            # бессмыслен и засоряет журнал — помечаем версию неудачной.
+            try:
+                updater.update_state(BASE, applying="", applying_at=0.0,
+                                     failed_version=version,
+                                     failed_at=time.time(),
+                                     last_error=msg,
+                                     last_error_at=time.time())
+            except Exception:  # noqa
+                pass
+            return False
+        self._update_proc = proc
+        self._update_temp = td
+        self._update_ready = ready
+        self._update_apply_version = version
+        self._update_apply_deadline = time.time() + 40
+        self._update_apply_pending = True
+        self._update_wait_logged = None
+        self._update_apply_timer.start()
+        self.append_log("Устанавливаю обновление %s, перезапуск…" % version)
+        self._render_update_state(self._read_update_state())
+        return True
+
+    def _abort_update_apply(self, msg, mark_failed=True, backoff=60.0):
+        version = self._update_apply_version
+        if self._update_proc is not None and self._update_proc.poll() is None:
+            try:
+                updater.kill_process_tree(self._update_proc)
+            except Exception:  # noqa
+                pass
+        self._update_apply_timer.stop()
+        self._update_apply_pending = False
+        self._update_proc = None
+        self._update_temp = None
+        self._update_ready = None
+        self._update_apply_version = None
+        self._update_apply_backoff_until = time.time() + backoff
+        changes = {"applying": "", "applying_at": 0.0}
+        if mark_failed and version:
+            # Helper, не успевший даже начать замену (не стартовал, убит
+            # антивирусом, завершился до ready), не пишет failed_version сам.
+            # Без этого GUI повторял бы запуск каждые 60 секунд.
+            changes.update(
+                failed_version=version, failed_at=time.time(),
+                last_error=msg, last_error_at=time.time(),
+            )
+        try:
+            updater.update_state(BASE, **changes)
+        except Exception:  # noqa
+            pass
+        self.append_log("Обновление не установлено: %s" % msg)
+
+    def _poll_update_apply(self):
+        if not self._update_apply_pending:
+            self._update_apply_timer.stop()
+            return
+        ready = bool(self._update_ready and os.path.isfile(self._update_ready))
+        if ready:
+            st = self._read_update_state()
+            # Если helper уже успел завершиться без следа установки —
+            # не закрываем окно: значит, он упал до замены файлов.
+            if (self._update_proc is not None
+                    and self._update_proc.poll() is not None
+                    and st.get("installed_version") != self._update_apply_version
+                    and updater.current_version(BASE) != self._update_apply_version):
+                transient = getattr(self._update_proc, "returncode", None) == 2
+                self._abort_update_apply("помощник завершился до установки",
+                                         mark_failed=not transient,
+                                         backoff=300.0 if transient else 60.0)
+                return
+            self._update_apply_pending = False
+            self._update_restarting = True
+            self._update_apply_timer.stop()
+            self._update_poll_timer.stop()
+            self._update_check_timer.stop()
+            try:
+                self.save_cfg()
+            except Exception:  # noqa
+                pass
+            self.append_log("Перезапуск для обновления %s…"
+                            % self._update_apply_version)
+            self.close()
+            return
+        if self._update_proc is not None and self._update_proc.poll() is not None:
+            transient = getattr(self._update_proc, "returncode", None) == 2
+            self._abort_update_apply("помощник завершился до замены файлов",
+                                     mark_failed=not transient,
+                                     backoff=300.0 if transient else 60.0)
+            return
+        if time.time() > self._update_apply_deadline:
+            self._abort_update_apply("помощник обновления не ответил")
+
     # -------------------------------------------------- запуск
     def active_chain(self):
         return [r.name for r in self.rows if r.check.isChecked()]
 
     def run_now(self, slot=None):
         """Запустить синтез. True — стартовали, False — не смогли."""
-        if self._cancelling or self._close_pending or self._progress_live:
+        if (self._cancelling or self._close_pending or self._progress_live
+                or self._update_restarting or self._update_apply_pending):
             return False
         if self.worker and self.worker.isRunning():
             return False
@@ -1352,6 +1831,8 @@ class Window(QWidget):
 
     # -------------------------------------------------- расписание (таймер)
     def check_schedule(self):
+        if self._update_restarting or self._update_apply_pending:
+            return
         self._update_schedule_status()
         # Внешний запуск из планировщика пишет общий runstate. Пока GUI свободен,
         # подтягиваем его last_run в карточку/статус (иначе до перезапуска окна
@@ -1392,6 +1873,31 @@ class Window(QWidget):
             break
 
     def closeEvent(self, e):
+        # Если окно закрывают до ready-файла, helper ещё не подтвердил, что
+        # готов к замене: отменяем его и закрываемся обычным путём. Иначе
+        # при сбое helper-а пользователь остался бы без окна.
+        if self._update_apply_pending:
+            ready = bool(self._update_ready and os.path.isfile(self._update_ready))
+            if not ready:
+                self._abort_update_apply(
+                    "окно закрыто до подтверждения готовности помощника",
+                    mark_failed=False)
+        # Обновление: helper уже ждёт наш PID (ready-файл записан).
+        # Закрываемся без вопросов; если установка сорвётся, helper сам
+        # вернёт старую версию и запустит её.
+        if self._update_restarting or self._update_apply_pending:
+            for t in (self._update_poll_timer, self._update_check_timer,
+                      self._update_apply_timer):
+                try:
+                    t.stop()
+                except Exception:  # noqa
+                    pass
+            try:
+                self.save_cfg()
+            except Exception:  # noqa
+                pass
+            super().closeEvent(e)
+            return
         # Не уничтожаем работающий QThread: это даёт SIGABRT. Сначала
         # спрашиваем и просим кооперативную отмену, закрываемся после сигнала
         # on_fail/on_done через _maybe_close_pending().
@@ -1433,6 +1939,13 @@ class Window(QWidget):
 # Планировщику Windows GUI не нужен: без этой ветки `WeatherCast-73.76.exe
 # --run --slot 07:30` открывал окно и НЕ создавал файл.
 CLI_FLAGS = ("--run", "--selftest", "--show-config", "--slot")
+if os.path.abspath(weather.WRITE_DIR) == os.path.abspath(BASE):
+    GUI_LOCK = os.path.join(BASE, ".gui.lock")
+else:
+    # На read-only папке WRITE_DIR = %TEMP%; разные установки не должны
+    # делить один замок — добавляем короткий хеш пути установки.
+    _tag = hashlib.sha1(os.path.abspath(BASE).encode("utf-8")).hexdigest()[:12]
+    GUI_LOCK = os.path.join(weather.WRITE_DIR, ".gui-%s.lock" % _tag)
 
 
 def main():
@@ -1440,15 +1953,39 @@ def main():
     if any(a == f or a.startswith(f + "=") for f in CLI_FLAGS for a in args):
         return weather.cli(args)          # без окна: синтез и выход
 
-    app = QApplication(sys.argv)
-    style.apply_style(app)          # Fusion + единый QSS
-    w = Window()
-    # 1366×768: окно с заголовком и панелью задач не должно вылезать за экран.
-    # 700 + рамка/заголовок (~40) + панель задач (~40) укладываются в 768.
-    w.resize(600, 700)
-    w.setMinimumWidth(540)
-    w.show()
-    return app.exec()
+    # Один GUI на установку: helper обновления не должен менять файлы под
+    # вторым окном. CLI-режимы выше замок не берут — планировщик работает
+    # независимо и защищён .synthesis.lock.
+    gui_lock = applock.FileLock(GUI_LOCK)
+    if not gui_lock.acquire(blocking=False):
+        if getattr(gui_lock, "open_error", None) is not None:
+            # Замок не открылся (например, каталог недоступен) — не врём
+            # «программа уже запущена»; работаем без single-instance.
+            gui_lock = None
+        else:
+            app = QApplication(sys.argv)
+            QMessageBox.information(None, "WeatherCast 73.76",
+                                    "Программа уже запущена.")
+            return 1
+    try:
+        app = QApplication(sys.argv)
+        style.apply_style(app)          # Fusion + единый QSS
+        w = Window()
+        # 1366×768: окно с заголовком и панелью задач не должно вылезать за экран.
+        # 700 + рамка/заголовок (~40) + панель задач (~40) укладываются в 768.
+        w.resize(600, 700)
+        w.setMinimumWidth(540)
+        w.show()
+        # Отметка успешного старта для helper-а обновления (он ждёт её после
+        # запуска новой версии). Не влияет на работу, если автообновление не идёт.
+        try:
+            updater.mark_booted(BASE, weather.VERSION)
+        except Exception:  # noqa
+            pass
+        return app.exec()
+    finally:
+        if gui_lock is not None:
+            gui_lock.release()
 
 
 if __name__ == "__main__":

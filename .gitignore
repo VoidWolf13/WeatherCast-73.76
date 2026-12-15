@@ -8,6 +8,7 @@ build/
 dist/
 *_internal/
 WeatherCast-73.76.exe
+WeatherCastUpdater.exe
 WeatherRoster.exe
 WeatherRostov.exe
 WeatherCLI.exe
@@ -44,3 +45,7 @@ Thumbs.db
 # --- Секреты ---
 .env
 *.key
+.synthesis.lock
+update.log
+.gui.lock
+.gui-*.lock

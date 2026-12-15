@@ -1,0 +1,4 @@
+# Windows batch files должны оставаться с CRLF; git не должен считать CR
+# хвостовым пробелом в diff --check.
+*.bat text eol=crlf
+*.sh text eol=lf

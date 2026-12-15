@@ -153,6 +153,15 @@ QPushButton#primary:disabled { background: $NEUTRAL_BG; color: $TEXT_DISABLED; }
 QPushButton#del { border: none; background: transparent; color: $TEXT_SECOND; min-height: 22px; padding: 0 6px; }
 QPushButton#del:hover { color: $ERROR; }
 
+QPushButton#update {
+    border: none; background: transparent; color: $TEXT_SECOND;
+    min-height: 22px; padding: 0 6px; font-size: 8pt;
+}
+QPushButton#update:hover { color: $TEXT_PRIMARY; background: $BG_HOVER; border-radius: 6px; }
+QPushButton#update[state="available"] { color: $SUCCESS; font-weight: 600; }
+QPushButton#update[state="warning"] { color: $WARNING; font-weight: 600; }
+QPushButton#update[state="work"] { color: $ACCENT; }
+
 QPushButton#arr { border: none; background: transparent; padding: 0; min-height: 20px; }
 QPushButton#arr:hover { background: $BG_HOVER; border-radius: 6px; }
 QPushButton#arr:disabled { background: transparent; }

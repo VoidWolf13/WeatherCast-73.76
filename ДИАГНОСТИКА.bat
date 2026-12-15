@@ -11,7 +11,18 @@ echo   ДИАГНОСТИКА WeatherCast 73.76
 echo ============================================================
 echo.
 echo [1/6] Копирую сборку на локальный диск (обход virtiofs) ...
-robocopy "%SRC%" "%DST%" /E /XO /NFL /NDL /NJH /NJS /NP /R:1 /W:1 >nul
+rem Если в локальной копии уже есть состояние автообновления (.update\state.json),
+rem программные файлы из D: не копируем: иначе сборка D: перетрёт автообновлённую
+rem версию и может попасть под замену helper-а. Копируем только пользовательские
+rem данные. Для принудительной синхронизации сборки: set WC_FORCE_SYNC=1.
+set "AUTOUPD="
+if exist "%DST%\.update\state.json" set "AUTOUPD=1"
+if "%WC_FORCE_SYNC%"=="1" set "AUTOUPD="
+if defined AUTOUPD (
+  robocopy "%SRC%" "%DST%" /E /XO /XD _internal .update .backup /XF update.log .synthesis.lock .gui.lock runstate.json.lock config.json.lock WeatherCast-73.76.exe WeatherCastUpdater.exe VERSION ВЕРСИЯ.txt ЗАПУСК_ПРОГРАММЫ.bat ДИАГНОСТИКА.bat ПОГОДА_ПО_РАСПИСАНИЮ.bat /NFL /NDL /NJH /NJS /NP /R:1 /W:1 >nul
+) else (
+  robocopy "%SRC%" "%DST%" /E /XO /XD .update .backup /XF update.log .synthesis.lock .gui.lock runstate.json.lock config.json.lock /NFL /NDL /NJH /NJS /NP /R:1 /W:1 >nul
+)
 if errorlevel 8 (echo        ОШИБКА копирования & pause & exit /b 1)
 if not exist "%DST%\WeatherCast-73.76.exe" (echo        EXE НЕ НАЙДЕН: %DST% & pause & exit /b 1)
 echo        готово: %DST%
@@ -35,8 +46,9 @@ if exist "%TEMP%\weather.log" (type "%TEMP%\weather.log") else (echo    НЕТ)
 echo ---------- ПОГОДА.wav ----------
 if exist "%DST%\ПОГОДА.wav" (dir "%DST%\ПОГОДА.wav") else (echo    НЕ СОЗДАН)
 echo.
-echo [6/6] Возвращаю изменения и новые файлы в сборку ...
-robocopy "%DST%" "%SRC%" /E /XO /NFL /NDL /NJH /NJS /NP /R:1 /W:1 >nul
+echo [6/6] Возвращаю пользовательские данные в сборку ...
+echo        (программные файлы и .update/.backup не копируются)
+robocopy "%DST%" "%SRC%" /E /XO /XD _internal .update .backup /XF update.log runstate.json.lock config.json.lock .synthesis.lock .gui.lock WeatherCast-73.76.exe WeatherCastUpdater.exe VERSION ВЕРСИЯ.txt ЗАПУСК_ПРОГРАММЫ.bat ДИАГНОСТИКА.bat ПОГОДА_ПО_РАСПИСАНИЮ.bat /NFL /NDL /NJH /NJS /NP /R:1 /W:1 >nul
 if errorlevel 8 (echo        ВНИМАНИЕ: часть файлов не скопировалась обратно.) else (echo        готово: изменения в %SRC%)
 echo ============================================================
 pause

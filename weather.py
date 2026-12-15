@@ -38,6 +38,8 @@ import urllib.parse
 import datetime
 from contextlib import contextmanager
 
+import applock
+
 # Консольные подпроцессы (ffmpeg/ffprobe/piper) в GUI-сборке под Windows
 # создают мелькающие окна cmd — CREATE_NO_WINDOW их прячет. На Linux флаг = 0.
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -180,6 +182,9 @@ def _dir_writable(d):
 # молча пропадали и журнал, и готовый файл.
 WRITE_DIR = BASE if _dir_writable(BASE) else tempfile.gettempdir()
 LOG_FILE = os.path.join(WRITE_DIR, "weather.log")
+# Замок на всё время создания файла. Его же берёт helper обновления:
+# пока идёт синтез, замена программных файлов не начнётся, и наоборот.
+SYNTH_LOCK = os.path.join(WRITE_DIR, ".synthesis.lock")
 
 def log(msg):
     global LOG_FILE
@@ -1441,11 +1446,22 @@ def _run_impl(out_file=None, chain=None):
 
 
 def run(out_file=None, chain=None):
-    """Обёртка: чистит временные каталоги синтеза даже при ошибке/отмене."""
+    """Обёртка: чистит временные каталоги синтеза и держит замок синтеза.
+
+    Замок нужен не только для защиты от параллельных запусков: helper
+    автообновления берёт тот же файл, поэтому замена exe/_internal не может
+    произойти, пока файл создаётся, а новый синтез не стартует посреди
+    замены. Если замок занят, ждём (обновление занимает секунды).
+    """
     tmp_start = len(_TMP_DIRS)
+    lock = applock.FileLock(SYNTH_LOCK)
     try:
+        if not lock.acquire(blocking=True, timeout=300):
+            raise RuntimeError("Не удалось дождаться завершения обновления "
+                               "программы; попробуйте ещё раз")
         return _run_impl(out_file, chain)
     finally:
+        lock.release()
         cleanup_tmp(tmp_start)
 
 
@@ -1798,11 +1814,20 @@ def _selftest_impl(chain=None):
 
 def selftest(chain=None):
     """Проверка окружения без записи эфирного файла: ffmpeg/ffprobe, сеть, синтез.
-    chain — тестируемая цепочка (None → SYNTH_CHAIN). Возвращает dict для --json."""
+    chain — тестируемая цепочка (None → SYNTH_CHAIN). Возвращает dict для --json.
+
+    Держит тот же замок, что run() и helper обновления: диагностика не должна
+    идти одновременно с заменой программных файлов.
+    """
     tmp_start = len(_TMP_DIRS)
+    lock = applock.FileLock(SYNTH_LOCK)
     try:
+        if not lock.acquire(blocking=True, timeout=300):
+            raise RuntimeError("Не удалось дождаться завершения обновления "
+                               "программы; попробуйте ещё раз")
         return _selftest_impl(chain)
     finally:
+        lock.release()
         cleanup_tmp(tmp_start)
 
 

@@ -19,6 +19,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 _state_dir = os.path.join(tempfile.gettempdir(), "wtts-test-state")
 os.makedirs(_state_dir, exist_ok=True)
 os.environ["WEATHER_LOG_DIR"] = _state_dir
+# В тестах не запускаем настоящие фоновые проверки/скачивание обновлений.
+# Тесты автообновления снимают эту переменную через monkeypatch.
+os.environ.setdefault("WEATHERCAST_NO_AUTO_UPDATE", "1")
 
 @pytest.fixture(autouse=True)
 def isolated_state(tmp_path_factory, monkeypatch):
@@ -36,6 +39,7 @@ def isolated_state(tmp_path_factory, monkeypatch):
     d = tmp_path_factory.mktemp("state")
     monkeypatch.setattr(weather, "RUNSTATE", str(d / "runstate.json"))
     monkeypatch.setattr(weather, "LOG_FILE", str(d / "weather.log"))
+    monkeypatch.setattr(weather, "SYNTH_LOCK", str(d / ".synthesis.lock"))
 
 
 @pytest.fixture(scope="session")

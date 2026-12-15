@@ -6,7 +6,12 @@
 |---|---|
 | `weather.py` | ядро: запрос Open-Meteo (резерв met.no) → текст прогноза → синтез речи → микс с фоном |
 | `weather_gui.py` | интерфейс PySide6/Qt: KPI-карточки состояния, главное действие,
-  расписание, синтезаторы, журнал |
+  расписание, синтезаторы, журнал, кнопка/настройка автообновления |
+| `updater.py` | проверка GitHub Releases, SHA-256, staging и helper применения;
+  собирается также в отдельный `WeatherCastUpdater.exe` |
+| `applock.py` | межпроцессные файловые замки (flock/msvcrt) для синтеза и helper-а |
+| `WeatherCastUpdater.exe` | onefile-помощник: ждёт старый PID, меняет только
+  программные файлы, откатывает при ошибке, перезапускает новую версию |
 | `assets/` | музыкальный фон `WEATHER_2023_IIII.wav` |
 | `voices/` | модели голосов Piper (`.onnx`) |
 | `Разработка/Скрипты сборки/` | `wtts-build.sh` — сборка + выкладка + автотест |
@@ -18,6 +23,13 @@
 | `config.json` | только GUI | пользовательские настройки: путь, синтезаторы (включённость, голос, громкость), расписание |
 | `runstate.json` | GUI **и** CLI | служебный журнал: `last_run`, `slot_results`, `fired`; запись атомарная, RMW — под `runstate.json.lock` |
 | `weather.log` | оба | текст текущего прогона |
+| `.synthesis.lock` | `weather.run()` и helper | замок «идёт синтез / идёт замена файлов» |
+| `.gui.lock` | GUI (`main`) | один экземпляр GUI на установку (в `WRITE_DIR`, на read-only — в `%TEMP%`); CLI-режимы его не берут |
+| `.update/state.json` | helper и GUI (чтение) | `last_check`, версии, staging, ошибки, `failed_version` |
+| `.update/booted.json` | новая версия при старте | health-маркер для helper-а |
+| `.update/<версия>/` | helper | распакованный, проверенный staging |
+| `.backup/<версия>-<время>/` | helper | старые программные файлы для отката |
+| `update.log` | helper | журнал проверки/загрузки/замены/отката |
 
 Разделение намеренное. Раньше исход прогона лежал в `config.json`, поэтому
 запуск из планировщика по CLI не был виден в интерфейсе, а слот мог сработать
@@ -37,6 +49,39 @@
 `weather.py --run --slot HH:MM` — запуск по расписанию из CLI (планировщик
 Windows): проверяет `fired`, пишет исход в `runstate.json` и возвращает
 `{"ok": false, "skipped_slot": "HH:MM"}`, если слот уже отработал.
+
+## Автообновление
+
+```
+GUI → helper --check-stage → GitHub API → zip + SHA-256 → .update/<версия>
+GUI (опрос state.json) → безопасное окно? → helper --apply (из %TEMP%)
+     → check.lock + .synthesis.lock (≤5 с) → ready → GUI закрывается
+     → wait PID → .gui.lock → exe/_internal в .backup → новые файлы
+     → отпустить .gui.lock → запуск новой версии → booted.json + 2 с liveness
+     → успех / откат и запуск старой
+```
+
+- `WeatherCast-73.76.exe` при старте пишет `.update/booted.json`; helper ждёт
+  его после замены и ещё 2 с проверяет, что GUI не упал. Старый boot-маркер
+  перед запуском удаляется.
+- `weather.run()` и `selftest()` держат `.synthesis.lock`; helper берёт тот же
+  замок и `.update/check.lock` до ready-файла, поэтому GUI закрывается только
+  когда замки уже взяты (окно не пропадает на время ожидания). GUI не
+  запускает helper во время синтеза, при открытом диалоге и в безопасном
+  окне расписания (10 минут до слота, 120 с после).
+- Заменяются только программные файлы, перечисленные в staging; защищённые
+  пользовательские имена (`config.json`, `runstate.json`, `weather.log`,
+  `ПОГОДА.wav`, `update.log`) и `.update`/`.backup` пропускаются. Поэтому
+  открытый в плеере `ПОГОДА.wav` не мешает обновлению.
+- Если helper не может взять замок/дождаться PID/новая версия не стартовала —
+  ошибка до первого переноса нового файла считается transient: staging
+  сохраняется, failed не ставится, helper выходит с кодом 2, GUI остаётся
+  открытым (backoff 300 с). После начала замены — откат из `.backup`, пометка
+  failed на 24 часа; GUI показывает «Повторить X». `.gui.lock` на время
+  замены не даёт второму окну зайти под обновление.
+- Первый выпуск с автообновлением (0.28.0) ставится вручную; в 0.27.2/0.27.3
+  helper-а и кода обновления не было. Проверка и загрузка идут в helper-е,
+  а не в UI-потоке, поэтому окно не блокируется и закрытие не ломает QThread.
 
 ## Конвейер
 
@@ -84,5 +129,10 @@ Open-Meteo (резерв met.no) → build_text() → синтез (Edge TTS →
 
 PyInstaller (onedir) под Wine + Windows-Python; в сборку включаются ffmpeg/
 ffprobe, piper с DLL, espeak-ng-data, onnxruntime, модели голосов и фон.
-Готовая папка выкладывается в LinWinData (в ВМ Win10 видна как диск D:).
-Версия и статус берутся из файла [`../VERSION`](../VERSION).
+Дополнительно собирается onefile `WeatherCastUpdater.exe` (stdlib, без Qt) и
+кладётся рядом с `WeatherCast-73.76.exe`. Готовая папка выкладывается в
+LinWinData (в ВМ Win10 видна как диск D:). Версия и статус берутся из файла
+[`../VERSION`](../VERSION). `wtts-build.sh build` проверяет, что PyInstaller
+не потерял `updater`/`applock`; `wtts-build.sh pack` делает релизный zip
+(`WeatherCast-73.76-<версия>-win64.zip`) с exe, helper-ом, VERSION,
+ВЕРСИЯ.txt и `_internal`, без пользовательских данных.
