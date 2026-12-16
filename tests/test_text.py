@@ -30,7 +30,7 @@ def test_night_single_temperature_word():
         "hourly": hourly,
         "daily": {},
     }
-    pri = weather.build_text(data)
+    pri = weather.build_text(data, now=datetime.datetime.combine(today, datetime.time(21)))
     night = [s for _, s in pri if s.startswith("Ночью")]
     assert night == ["Ночью минус два градуса, ясно."]
 
@@ -69,7 +69,8 @@ def test_source_is_announced_without_current_temperature():
     today = weather._today_msk()
     hourly = _day_hours(today, 9, 19, 5)
     data = {"source": "met.no", "current": {}, "hourly": hourly, "daily": {}}
-    pri = weather.build_text(data)
+    pri = weather.build_text(
+        data, now=datetime.datetime.combine(today, datetime.time(10)))
     assert pri[0][1].startswith("По данным метеосервиса met.no, в Ростове сегодня днём")
 
 
@@ -89,7 +90,8 @@ def test_tomorrow_is_looked_up_by_msk_date_not_by_index():
     }
     pri = weather.build_text({"source": "Open-Meteo",
                               "current": {"temperature_2m": 5},
-                              "hourly": hourly, "daily": daily})
+                              "hourly": hourly, "daily": daily},
+                             now=datetime.datetime.combine(today, datetime.time(10)))
     assert any(s.startswith("Завтра") for _, s in pri)
 
 
@@ -105,7 +107,8 @@ def test_drizzle_does_not_add_rain_tomorrow():
     }
     pri = weather.build_text({"source": "Open-Meteo",
                               "current": {"temperature_2m": 5},
-                              "hourly": hourly, "daily": daily})
+                              "hourly": hourly, "daily": daily},
+                             now=datetime.datetime.combine(today, datetime.time(10)))
     text = " ".join(s for _, s in pri)
     assert "морось" in text
     assert "Возможен дождь" not in text
@@ -130,5 +133,6 @@ def test_partial_data_does_not_crash_build_text():
         "hourly": _day_hours(day, 9, 19, [None, 1, 2, 3, 4, 5, 6, 7, 8, 9]),
         "daily": None,
     }
-    pri = weather.build_text(data)
+    pri = weather.build_text(
+        data, now=datetime.datetime.combine(day, datetime.time(10)))
     assert pri and "По данным метеосервиса Open-Meteo" in pri[0][1]

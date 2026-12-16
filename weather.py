@@ -843,20 +843,30 @@ def _date_index(dates, target):
     return None
 
 
-def build_text(data):
+def build_text(data, now=None):
     """Список (приоритет, предложение). Меньший приоритет — важнее, его оставляем
     при нехватке времени (см. docs/TEXT-RULES.md).
-    Порядок в эфире: Сейчас -> Сегодня -> Ночью -> Завтра.
-    Ветер, давление и влажность — детали дня, низкий приоритет (режутся первыми).
+    Порядок в эфире: Сейчас -> Сегодня (днём/вечером) -> Ночью -> Завтра.
+    Ветер, давление и влажность — детали дневного/вечернего блока, низкий
+    приоритет (режутся первыми).
        0 — сейчас (ядро, не режется)           3 — влажность
-       1 — температура+погода дня/ночи/завтра  4 — давление
+       1 — температура+погода дня/вечера/ночи/завтра  4 — давление
        2 — ветер (только скорость, без порывов) 5 — осадки завтра (низший)
-    Направление ветра не называем — только скорость."""
+    Время суток определяем по Москве:
+       06:00–16:59 — «Сегодня днём», окно с текущего часа до 19:00 (не раньше 9:00);
+       17:00–20:59 — «Сегодня вечером», окно с текущего часа до 21:00;
+       21:00–05:59 — только «Ночью» (21:00–07:00; после полуночи — 00:00–07:00).
+    Направление ветра не называем — только скорость. now — для тестов."""
     data = data if isinstance(data, dict) else {}
     cur = data.get("current") if isinstance(data.get("current"), dict) else {}
     daily = data.get("daily") if isinstance(data.get("daily"), dict) else {}
     hourly = data.get("hourly") if isinstance(data.get("hourly"), dict) else {}
-    today = _today_msk()
+    if now is None:
+        now = datetime.datetime.now(_MSK)
+    elif getattr(now, "tzinfo", None) is not None:
+        now = now.astimezone(_MSK).replace(tzinfo=None)
+    today = now.date()
+    hour = now.hour
     src = data.get("source") if isinstance(data.get("source"), str) else ""
     out = []
     source_announced = False
@@ -877,15 +887,24 @@ def build_text(data):
             plural(t, "градус", "градуса", "градусов"))))
         source_announced = bool(src)
 
-    # 2. Сегодня днём (9:00–19:00): температура+погода, ветер, давление, влажность
-    di = _hours(hourly, 0, 9, 19, base=today)
+    # 2. Сейчас день или вечер? До 17:00 — «Сегодня днём» (до 19:00),
+    #    17:00–21:00 — «Сегодня вечером» (до 21:00). Окно начинается с текущего
+    #    часа, чтобы в 12:00 не звучали уже прошедшие 9–11, а в 18:00 —
+    #    прошедший день. После 21:00 дневной/вечерний блок не нужен.
+    daypart = None
+    if 6 <= hour < 17:
+        daypart = ("Сегодня днём", max(9, hour), 19)
+    elif 17 <= hour < 21:
+        daypart = ("Сегодня вечером", max(17, hour), 21)
+    di = _hours(hourly, 0, daypart[1], daypart[2], base=today) if daypart else []
     if di:
+        label, _, _ = daypart
         lo = _pick(hourly, "temperature_2m", di, min)
         hi = _pick(hourly, "temperature_2m", di, max)
         w, wet = wmo(_pick(hourly, "weather_code", di, max))
         if lo is not None and hi is not None:
-            out.append((1, "Сегодня днём %s %s, %s." % (
-                _temp_range(lo, hi), _deg_range(lo, hi),
+            out.append((1, "%s %s %s, %s." % (
+                label, _temp_range(lo, hi), _deg_range(lo, hi),
                 w)))
             wmin = _pick(hourly, "wind_speed_10m", di, min)
             wmax = _pick(hourly, "wind_speed_10m", di, max)
@@ -903,9 +922,12 @@ def build_text(data):
                 out.append((4, "Атмосферное давление %s %s ртутного столба." % (
                     num_word(p), plural(p, "миллиметр", "миллиметра", "миллиметров"))))
 
-    # 3. Ночью (21:00–07:00): температура и погода, затем (низший приоритет)
-    #    влажность и давление — заполняют эфир при запасе времени.
-    ni = _hours(hourly, 0, 21, 24, base=today) + _hours(hourly, 1, 0, 7, base=today)
+    # 3. Ночью: 21:00–07:00. Если сейчас 00:00–05:59 — это текущая ночь
+    #    (00:00–07:00), иначе — предстоящая (21:00–24:00 + 00:00–07:00).
+    if hour < 6:
+        ni = _hours(hourly, 0, 0, 7, base=today)
+    else:
+        ni = _hours(hourly, 0, 21, 24, base=today) + _hours(hourly, 1, 0, 7, base=today)
     if ni:
         lo = _pick(hourly, "temperature_2m", ni, min)
         hi = _pick(hourly, "temperature_2m", ni, max)
