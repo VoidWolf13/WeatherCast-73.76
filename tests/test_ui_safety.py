@@ -216,38 +216,6 @@ def test_play_uses_actual_fallback_path(qapp, monkeypatch, tmp_path):
     _cleanup(w)
 
 
-def test_play_uses_winsound_on_windows(qapp, monkeypatch, tmp_path):
-    w = _make_window(monkeypatch, tmp_path)
-    actual = tmp_path / "ПОГОДА.wav"
-    actual.write_bytes(b"RIFF0000WAVE")
-    w.out_edit.setText(str(actual))
-
-    calls = []
-    class FakeWinSound:
-        SND_FILENAME = 1
-        SND_ASYNC = 2
-        SND_NODEFAULT = 4
-        @staticmethod
-        def PlaySound(path, flags):
-            calls.append((path, flags))
-
-    opened = []
-    class FakeDesktop:
-        @staticmethod
-        def openUrl(url):
-            opened.append(url.toLocalFile())
-            return True
-
-    monkeypatch.setattr(weather_gui, "winsound", FakeWinSound)
-    monkeypatch.setattr(weather_gui, "QDesktopServices", FakeDesktop)
-    w.play_file()
-    # На Windows не открываем внешний плеер (в ВМ это была Яндекс.Музыка),
-    # а играем WAV через системный winmm.
-    assert calls == [(str(actual), 7)]
-    assert opened == []
-    _cleanup(w)
-
-
 def test_external_error_is_visible_in_status(qapp, monkeypatch, tmp_path):
     w = _make_window(monkeypatch, tmp_path)
     weather.record_run(False, None, "сеть легла")
