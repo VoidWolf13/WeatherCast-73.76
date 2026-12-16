@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """Источник данных в эфире и ровная длительность фона.
 
-Заказчик просил называть реальный источник прогноза в начале текста, а файл
-должен быть ровно 35 секунд. Здесь проверяются оба контракта: подпись
-Open-Meteo / met.no и фактическая длина фоновой дорожки.
+Заказчик решил всегда говорить «По данным Опэн Метео» — даже при резервном
+met.no. Фактический источник при этом остаётся в data["source"] и журнале.
+Здесь проверяются оба контракта и ровная длительность фона 35 секунд.
 """
 import wave
 
@@ -13,7 +13,7 @@ import weather
 
 
 @pytest.mark.parametrize("source", ["Open-Meteo", "met.no"])
-def test_build_text_starts_with_real_source(source):
+def test_build_text_always_says_open_meteo(source):
     data = {
         "source": source,
         "current": {"temperature_2m": 11},
@@ -21,14 +21,17 @@ def test_build_text_starts_with_real_source(source):
     }
     pri = weather.build_text(data)
     assert pri[0] == (
-        0, "По данным метеосервиса %s, в Ростове сейчас одиннадцать градусов." % source)
+        0, "По данным Опэн Метео, в Ростове сейчас одиннадцать градусов.")
+    # В данных и журнале фактический источник не подменяется.
+    assert data["source"] == source
 
 
-def test_build_text_without_source_keeps_old_wording():
+def test_build_text_without_source_also_says_open_meteo():
     pri = weather.build_text({
         "current": {"temperature_2m": 11}, "hourly": {}, "daily": {},
     })
-    assert pri[0] == (0, "В Ростове сейчас одиннадцать градусов.")
+    assert pri[0] == (
+        0, "По данным Опэн Метео, в Ростове сейчас одиннадцать градусов.")
 
 
 def _minimal_weather():

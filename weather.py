@@ -279,6 +279,10 @@ STATION_URL = "https://radio7.ru" # сайт станции
 
 LAT, LON = 47.2357, 39.7015          # Ростов-на-Дону
 CITY     = "В Ростове"                # предложный падеж для эфира
+# Так источник звучит в эфире всегда (решение заказчика 16.12.2026):
+# даже если данные пришли с резервного met.no. Реальный источник остаётся
+# в data["source"] и в журнале «[источник] ...».
+SOURCE_SPEECH = "Опэн Метео"
 VOICE    = "ru-RU-DmitryNeural"       # запасной: ru-RU-SvetlanaNeural
 _MSK     = datetime.timezone(datetime.timedelta(hours=3))  # Европейская Москва, без DST
 
@@ -867,25 +871,22 @@ def build_text(data, now=None):
         now = now.astimezone(_MSK).replace(tzinfo=None)
     today = now.date()
     hour = now.hour
-    src = data.get("source") if isinstance(data.get("source"), str) else ""
     out = []
     source_announced = False
 
     # 1. Сейчас — только температура (ядро, не режется). Погоду в блоке
     #    «сейчас» не называем — по требованию эфира.
-    #    Реальный источник данных (Open-Meteo или резервный met.no) называем
-    #    в самом начале и с тем же приоритетом 0, чтобы фраза не вырезалась.
+    #    В эфире всегда «По данным Опэн Метео»: заказчик решил не называть
+    #    резервный met.no (подробности слушателю не нужны). Фактический
+    #    источник по-прежнему пишется в data["source"] и журнал.
     t = cur.get("temperature_2m")
     if _is_number(t):
-        if src:
-            lead = "По данным метеосервиса %s, " % src
-            city = CITY[:1].lower() + CITY[1:]
-        else:
-            lead, city = "", CITY
+        lead = "По данным %s, " % SOURCE_SPEECH
+        city = CITY[:1].lower() + CITY[1:]
         out.append((0, "%s%s сейчас %s %s." % (
             lead, city, _temp(t),
             plural(t, "градус", "градуса", "градусов"))))
-        source_announced = bool(src)
+        source_announced = True
 
     # 2. Сейчас день или вечер? До 17:00 — «Сегодня днём» (до 19:00),
     #    17:00–21:00 — «Сегодня вечером» (до 21:00). Окно начинается с текущего
@@ -995,12 +996,12 @@ def build_text(data, now=None):
             out.append((7, "Атмосферное давление %s %s ртутного столба." % (
                 num_word(p), plural(p, "миллиметр", "миллиметра", "миллиметров"))))
 
-    # Если текущей температуры нет, источник всё равно обязан прозвучать:
-    # цепляем его к первому реально сформированному блоку.
-    if src and not source_announced and out:
+    # Если текущей температуры нет, «По данным Опэн Метео» всё равно звучит:
+    # цепляем фразу к первому реально сформированному блоку.
+    if not source_announced and out:
         first = out[0][1]
         first = first[:1].lower() + first[1:]
-        out[0] = (0, "По данным метеосервиса %s, в Ростове %s" % (src, first))
+        out[0] = (0, "По данным %s, в Ростове %s" % (SOURCE_SPEECH, first))
 
     return out
 
