@@ -500,6 +500,9 @@ class Window(QWidget):
         self._update_apply_backoff_until = 0.0
         self._update_check_temp = None
         self._update_ro_logged = False
+        # Ручная кнопка «Проверить обновления»: после проверки установить
+        # найденное обновление даже при выключенном автообновлении.
+        self._manual_update_requested = False
 
         self._build()
         self._apply_cfg()
@@ -643,10 +646,13 @@ class Window(QWidget):
         self.chk_auto.setToolTip("Проверять GitHub и автоматически ставить "
                                  "новые версии в безопасное время")
         self.chk_auto.toggled.connect(self._on_auto_update_toggled)
-        self.btn_update = QPushButton("Обновления")
+        self.btn_update = QPushButton("Проверить обновления")
         self.btn_update.setObjectName("update")
-        self.btn_update.setFixedHeight(24)
-        self.btn_update.setToolTip("Проверить обновления")
+        self.btn_update.setFixedHeight(26)
+        self.btn_update.setIcon(QApplication.style().standardIcon(QStyle.SP_BrowserReload))
+        self.btn_update.setIconSize(QSize(14, 14))
+        self.btn_update.setCursor(Qt.PointingHandCursor)
+        self.btn_update.setToolTip("Проверить обновления и установить новую версию")
         self.btn_update.clicked.connect(self._on_update_clicked)
         hh.addWidget(self.app_title)
         hh.addStretch(1)
@@ -1388,10 +1394,14 @@ class Window(QWidget):
         latest = st.get("latest_version") or ""
         err = st.get("last_error") or ""
         failed = bool(staged and updater.failed_recent(st, staged))
-        text, tip, state = "Обновления", "", ""
+        text, tip, state = "Проверить обновления", "", ""
         if applied:
             text = "Обновление…"
             tip = "Идёт установка обновления и перезапуск"
+            state = "work"
+        elif self._update_check_alive():
+            text = "Проверяю…"
+            tip = "Проверяю обновления на GitHub…"
             state = "work"
         elif staged:
             if failed:
@@ -1453,7 +1463,7 @@ class Window(QWidget):
         st = self._read_update_state()
         self._render_update_state(st)
         self._notify_update_state(st)
-        if not self._auto_update_allowed():
+        if not self._auto_update_allowed() and not self._manual_update_requested:
             return
         if self._update_apply_pending or self._applying_fresh(st):
             return
@@ -1461,8 +1471,15 @@ class Window(QWidget):
             return
         v = self._staged_newer(st)
         if not v:
+            # Ручная проверка завершилась без готового обновления — снимаем
+            # ожидание, иначе при выключенном автообновлении флаг зависнет.
+            if (self._manual_update_requested
+                    and not self._update_check_alive()
+                    and not self._applying_fresh(st)):
+                self._manual_update_requested = False
             return
         if updater.failed_recent(st, v):
+            self._manual_update_requested = False
             return
         if time.time() < self._update_apply_backoff_until:
             return
@@ -1480,7 +1497,11 @@ class Window(QWidget):
                 pass
             self._launch_update_check(force=True)
             return
-        self._start_update_apply(v)
+        if self._manual_update_requested:
+            self._manual_update_requested = False
+            self._start_update_apply(v, manual=True)
+        else:
+            self._start_update_apply(v)
 
     def _on_auto_update_toggled(self, checked):
         self.cfg["auto_update"] = bool(checked)
@@ -1509,7 +1530,12 @@ class Window(QWidget):
                 return
             self._start_update_apply(v, manual=True)
         else:
-            self._launch_update_check(force=True)
+            # Запоминаем ручной запрос: после проверки/загрузки установим
+            # обновление сами, даже если «Автообновление» выключено.
+            self._manual_update_requested = True
+            launched = self._launch_update_check(force=True)
+            if not launched and not self._update_check_alive():
+                self._manual_update_requested = False
 
     def _start_update_apply(self, version, manual=False):
         if self._update_restarting or self._update_apply_pending:
@@ -1582,6 +1608,7 @@ class Window(QWidget):
                 pass
         self._update_apply_timer.stop()
         self._update_apply_pending = False
+        self._manual_update_requested = False
         self._update_proc = None
         self._update_temp = None
         self._update_ready = None

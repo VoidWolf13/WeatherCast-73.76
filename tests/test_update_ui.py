@@ -93,7 +93,8 @@ def test_header_controls_and_persist(monkeypatch, tmp_path):
     w, base = _make_window(monkeypatch, tmp_path)
     try:
         assert w.chk_auto.isChecked()
-        assert w.btn_update.text() == "Обновления"
+        assert w.btn_update.text() == "Проверить обновления"
+        assert w.btn_update.objectName() == "update"
         w.chk_auto.setChecked(False)
         w.save_cfg()
         cfg = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
@@ -123,6 +124,7 @@ def test_manual_check_launches_helper(monkeypatch, tmp_path):
         assert calls and calls[0][0] == "--check-stage"
         assert "--force" in calls[0]
         assert w._update_check_proc is not None
+        assert w._manual_update_requested is True
         assert "Проверяю обновления" in w.log.toPlainText()
     finally:
         _cleanup(w)
@@ -424,5 +426,34 @@ def test_stale_applying_state_does_not_block_retry(monkeypatch, tmp_path):
         assert w._applying_fresh(updater.read_state(str(base))) is False
         w._poll_update()
         assert calls == ["start"]
+    finally:
+        _cleanup(w)
+
+
+def test_manual_check_applies_even_when_auto_update_off(monkeypatch, tmp_path):
+    """Кнопка «Проверить обновления» доводит установку до конца при авто=выкл."""
+    w, base = _make_window(monkeypatch, tmp_path, auto=False)
+    _stage_state(base)
+    started = []
+    monkeypatch.setattr(w, "_start_update_apply",
+                        lambda *a, **k: started.append((a, k)) or True)
+    w._manual_update_requested = True
+    try:
+        w._poll_update()
+        assert started, "ручная кнопка должна запускать установку"
+        assert started[0][0][0] == "9.9.9"
+        assert started[0][1].get("manual") is True
+        assert w._manual_update_requested is False
+    finally:
+        _cleanup(w)
+
+
+def test_manual_check_without_update_clears_pending(monkeypatch, tmp_path):
+    w, base = _make_window(monkeypatch, tmp_path, auto=False)
+    w._manual_update_requested = True
+    w._update_check_proc = None
+    try:
+        w._poll_update()
+        assert w._manual_update_requested is False
     finally:
         _cleanup(w)

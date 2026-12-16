@@ -154,13 +154,19 @@ QPushButton#del { border: none; background: transparent; color: $TEXT_SECOND; mi
 QPushButton#del:hover { color: $ERROR; }
 
 QPushButton#update {
-    border: none; background: transparent; color: $TEXT_SECOND;
-    min-height: 22px; padding: 0 6px; font-size: 8pt;
+    border: 1px solid $BORDER; background: $BG_FIELD;
+    color: $TEXT_PRIMARY; min-height: 26px; padding: 0 10px;
+    border-radius: 8px; font-size: 8.5pt; font-weight: 600;
 }
-QPushButton#update:hover { color: $TEXT_PRIMARY; background: $BG_HOVER; border-radius: 6px; }
-QPushButton#update[state="available"] { color: $SUCCESS; font-weight: 600; }
-QPushButton#update[state="warning"] { color: $WARNING; font-weight: 600; }
-QPushButton#update[state="work"] { color: $ACCENT; }
+QPushButton#update:hover { background: $BG_HOVER; border-color: $BORDER_HOVER; }
+QPushButton#update:pressed { background: $BG_PRESSED; }
+QPushButton#update[state="available"] {
+    color: $SUCCESS; border-color: $SUCCESS; background: $SUCCESS_BG;
+}
+QPushButton#update[state="warning"] {
+    color: $WARNING; border-color: $WARNING; background: $WARNING_BG;
+}
+QPushButton#update[state="work"] { color: $ACCENT; border-color: $ACCENT; }
 
 QPushButton#arr { border: none; background: transparent; padding: 0; min-height: 20px; }
 QPushButton#arr:hover { background: $BG_HOVER; border-radius: 6px; }
