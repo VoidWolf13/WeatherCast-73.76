@@ -123,7 +123,11 @@ PyInstaller падает («pyimod02_importers is NULL»). Запускать ч
 Для QEMU-ВМ (разработка, `~/VMs/Windows10`): Windows ждёт в RTC локальное
 время, поэтому QEMU запускается с `-rtc base=localtime`; иначе часы гостя
 отстают на 3 часа, а Edge TTS не проходит проверку токена по времени.
-Звук: `-audiodev alsa,id=snd0 -device intel-hda -device hda-duplex,audiodev=snd0`.
+Звук: `-audiodev sdl,id=snd0 -device intel-hda -device hda-output,audiodev=snd0`
+(вывод только, без микрофона). `alsa`/`hda-duplex` на host-PipeWire давали
+хрип и подвисание; `pa` в Flatpak QEMU не инициализируется
+(`Could not init 'pa' audio driver`). SDL-поток идёт через PipeWire; запись
+`monitor` во время проигрывания показывает чистый звук без разрывов.
 VirtioFs-шара (`D:`) видна, только если в госте запущена служба `VirtioFsSvc`
 (переведена в автоматический запуск).
 
@@ -267,7 +271,8 @@ gh api repos/VoidWolf13/WeatherCast-73.76/releases/latest \
 
 Реализовано в 0.28.0 (`updater.py`, `WeatherCastUpdater.exe`, `applock.py`);
 0.28.0 — релиз от 16.12.2026, 0.29.0 — релиз от 16.12.2026,
-0.29.1 — релиз от 16.12.2026, 0.29.2 — релиз от 16.12.2026.
+0.29.1 — релиз от 16.12.2026, 0.29.2 — релиз от 16.12.2026,
+0.29.3 — релиз от 16.12.2026.
 
 - Проверка: GitHub API `releases` (максимальная semver среди не-draft и
   не-prerelease), раз в 6 часов и вручную кнопкой «Проверить обновления». `latest` не

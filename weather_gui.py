@@ -43,6 +43,14 @@ else:
 sys.path.insert(0, BASE)
 
 import weather  # noqa: E402
+
+# Встроенное воспроизведение WAV на Windows: не поднимает тяжёлый плеер
+# (в ВМ по умолчанию .wav открывался в Яндекс.Музыке) и не зависит от
+# ассоциаций файлов. На остальных ОС просто открываем системный плеер.
+try:
+    import winsound
+except ImportError:  # не Windows
+    winsound = None
 import style    # noqa: E402
 import updater  # noqa: E402
 import applock  # noqa: E402
@@ -793,7 +801,9 @@ class Window(QWidget):
         self.btn_play = QPushButton("Прослушать")
         self.btn_play.setFixedHeight(H)
         self.btn_play.setMinimumWidth(96)
-        self.btn_play.setToolTip("Открыть ПОГОДА.wav в плеере")
+        self.btn_play.setToolTip(
+            "Прослушать результат" if winsound is not None
+            else "Открыть ПОГОДА.wav в плеере")
         self.btn_play.clicked.connect(self.play_file)
         hl.addWidget(self.out_edit, 1)
         hl.addWidget(btn)
@@ -1089,13 +1099,26 @@ class Window(QWidget):
             QDesktopServices.openUrl(QUrl.fromLocalFile(d))
 
     def play_file(self):
-        """Открыть готовый файл в системном плеере (проверить результат)."""
+        """Прослушать результат.
+
+        На Windows WAV играет сам Windows (winmm), без внешнего плеера:
+        так не запускается тяжёлое приложение и не мешают ассоциации .wav.
+        Если встроенный способ недоступен, открываем системный плеер.
+        """
         p = self._resolved_output_path()
-        if os.path.isfile(p):
-            QDesktopServices.openUrl(QUrl.fromLocalFile(p))
-        else:
+        if not os.path.isfile(p):
             QMessageBox.information(self, "Прослушать",
                                     "Файл ещё не создан:\n%s" % p)
+            return
+        if winsound is not None:
+            try:
+                winsound.PlaySound(
+                    p, winsound.SND_FILENAME | winsound.SND_ASYNC
+                    | winsound.SND_NODEFAULT)
+                return
+            except Exception:  # noqa
+                pass
+        QDesktopServices.openUrl(QUrl.fromLocalFile(p))
 
     # -------------------------------------------------- расписание
     @staticmethod
