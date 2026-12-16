@@ -457,3 +457,34 @@ def test_manual_check_without_update_clears_pending(monkeypatch, tmp_path):
         assert w._manual_update_requested is False
     finally:
         _cleanup(w)
+
+
+def test_poll_update_shows_no_updates_result(monkeypatch, tmp_path):
+    """После проверки без обновления видно и в строке статуса, и в журнале."""
+    w, base = _make_window(monkeypatch, tmp_path)
+    updater.update_state(
+        str(base), last_check=time.time(),
+        latest_version=weather.VERSION, staged_version="", last_error="")
+    try:
+        w._poll_update()
+        text = w.update_note.text()
+        assert "Обновлений нет" in text
+        assert "проверено в" in text
+        assert w.update_note.isVisible()
+        assert "обновлений нет" in w.log.toPlainText().lower()
+    finally:
+        _cleanup(w)
+
+
+def test_poll_update_shows_error_result(monkeypatch, tmp_path):
+    w, base = _make_window(monkeypatch, tmp_path)
+    updater.update_state(
+        str(base), last_check=time.time(), latest_version="",
+        staged_version="", last_error="сеть недоступна")
+    try:
+        w._poll_update()
+        assert "Ошибка проверки" in w.update_note.text()
+        assert "сеть недоступна" in w.update_note.text()
+        assert w.update_note.property("state") == "error"
+    finally:
+        _cleanup(w)

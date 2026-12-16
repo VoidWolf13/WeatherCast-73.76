@@ -168,6 +168,13 @@ QPushButton#update[state="warning"] {
 }
 QPushButton#update[state="work"] { color: $ACCENT; border-color: $ACCENT; }
 
+/* ---- результат проверки обновлений (строка под шапкой) ---- */
+QLabel#updateNote { color: $TEXT_SECOND; font-size: 8pt; padding: 0 2px; }
+QLabel#updateNote[state="success"] { color: $SUCCESS; }
+QLabel#updateNote[state="info"] { color: $ACCENT; }
+QLabel#updateNote[state="warning"] { color: $WARNING; }
+QLabel#updateNote[state="error"] { color: $ERROR; }
+
 QPushButton#arr { border: none; background: transparent; padding: 0; min-height: 20px; }
 QPushButton#arr:hover { background: $BG_HOVER; border-radius: 6px; }
 QPushButton#arr:disabled { background: transparent; }

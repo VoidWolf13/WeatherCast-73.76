@@ -500,6 +500,7 @@ class Window(QWidget):
         self._update_apply_backoff_until = 0.0
         self._update_check_temp = None
         self._update_ro_logged = False
+        self._update_last_check_seen = 0.0
         # Ручная кнопка «Проверить обновления»: после проверки установить
         # найденное обновление даже при выключенном автообновлении.
         self._manual_update_requested = False
@@ -660,6 +661,13 @@ class Window(QWidget):
         hh.addWidget(self.btn_update)
         hh.addWidget(self.ver_chip)
         root.addWidget(head)
+        # Результат проверки обновлений — отдельной строкой под шапкой:
+        # «Проверяю…» → «Обновлений нет · проверено в 20:15» / «Ошибка…».
+        self.update_note = QLabel("")
+        self.update_note.setObjectName("updateNote")
+        self.update_note.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.update_note.setVisible(False)
+        root.addWidget(self.update_note)
 
         # KPI: три карточки — состояние одним взглядом
         kpi = QHBoxLayout()
@@ -1431,6 +1439,38 @@ class Window(QWidget):
             self.btn_update.setProperty("state", state)
             repolish(self.btn_update)
 
+        # Строка результата. Пустая — пока проверки не было; после проверки
+        # пользователь видит, что именно произошло, не открывая журнал.
+        last_check = 0.0
+        try:
+            last_check = float(st.get("last_check") or 0)
+        except (TypeError, ValueError):
+            pass
+        note, nstate = "", "neutral"
+        if applied:
+            note, nstate = "Устанавливаю обновление…", "info"
+        elif self._update_check_alive():
+            note, nstate = "Проверяю обновления на GitHub…", "info"
+        elif staged:
+            if failed:
+                note, nstate = "Прошлая попытка установки не удалась", "warning"
+            else:
+                note, nstate = "Обновление %s загружено и проверено" % staged, "success"
+        elif err:
+            note, nstate = "Ошибка проверки: %s" % err[:160], "error"
+        elif latest and updater.is_newer(latest, weather.VERSION):
+            note, nstate = "Доступно обновление %s" % latest, "info"
+        elif last_check:
+            when = datetime.datetime.fromtimestamp(last_check).strftime("%H:%M")
+            note, nstate = "Обновлений нет · проверено в %s" % when, "success"
+        self.update_note.setVisible(bool(note))
+        self.update_note.setText(note)
+        self.update_note.setToolTip(
+            ("%s. Установлена версия %s." % (err, weather.VERSION)) if err else note)
+        if self.update_note.property("state") != nstate:
+            self.update_note.setProperty("state", nstate)
+            repolish(self.update_note)
+
     def _notify_update_state(self, st):
         if not st:
             return
@@ -1439,7 +1479,11 @@ class Window(QWidget):
         latest = st.get("latest_version") or ""
         err = st.get("last_error") or ""
         failed = bool(staged and updater.failed_recent(st, staged))
-        sig = (cur, staged, latest, err, failed,
+        try:
+            last_check = float(st.get("last_check") or 0)
+        except (TypeError, ValueError):
+            last_check = 0.0
+        sig = (cur, staged, latest, err, failed, last_check,
                bool(self._update_restarting or self._update_apply_pending))
         if sig == self._update_log_sig:
             return
@@ -1456,6 +1500,11 @@ class Window(QWidget):
             self.append_log("Обновление: %s" % err)
         elif latest and updater.is_newer(latest, cur):
             self.append_log("Доступно обновление %s" % latest)
+        elif last_check and last_check != self._update_last_check_seen:
+            self.append_log("Проверка обновлений завершена: обновлений нет "
+                            "(установлена версия %s)" % cur)
+        if last_check and last_check != self._update_last_check_seen:
+            self._update_last_check_seen = last_check
 
     def _poll_update(self):
         if self._update_restarting:
