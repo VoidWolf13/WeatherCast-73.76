@@ -70,7 +70,7 @@ def test_source_is_announced_without_current_temperature():
     hourly = _day_hours(today, 9, 19, 5)
     data = {"source": "met.no", "current": {}, "hourly": hourly, "daily": {}}
     pri = weather.build_text(data)
-    assert pri[0][1].startswith("По данным met.no, в Ростове сегодня днём")
+    assert pri[0][1].startswith("По данным метеосервиса met.no, в Ростове сегодня днём")
 
 
 def test_tomorrow_is_looked_up_by_msk_date_not_by_index():
@@ -131,4 +131,4 @@ def test_partial_data_does_not_crash_build_text():
         "daily": None,
     }
     pri = weather.build_text(data)
-    assert pri and "По данным Open-Meteo" in pri[0][1]
+    assert pri and "По данным метеосервиса Open-Meteo" in pri[0][1]

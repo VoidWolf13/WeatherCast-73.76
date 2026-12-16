@@ -40,6 +40,10 @@ def isolated_state(tmp_path_factory, monkeypatch):
     monkeypatch.setattr(weather, "RUNSTATE", str(d / "runstate.json"))
     monkeypatch.setattr(weather, "LOG_FILE", str(d / "weather.log"))
     monkeypatch.setattr(weather, "SYNTH_LOCK", str(d / ".synthesis.lock"))
+    # Очередь Edge — процессное состояние; каждый тест начинает с чистого листа.
+    monkeypatch.setattr(weather, "_EDGE_LAST_REQUEST_AT", 0.0)
+    monkeypatch.setattr(weather, "_EDGE_COOLDOWN_UNTIL", 0.0)
+    monkeypatch.setattr(weather, "LAST_VOICE", None)
 
 
 @pytest.fixture(scope="session")

@@ -101,7 +101,7 @@ def test_edge_reports_attempt_number(monkeypatch, tmp_path):
 
     mp3 = tmp_path / "voice.mp3"
     assert weather.synth_edge(["Текст"], str(mp3)) is True
-    assert events == ["Edge TTS: Дмитрий, попытка 1 из 6…"]
+    assert events == ["Edge TTS: Дмитрий, попытка 1 из 3…"]
 
 
 def test_synthesize_falls_back_when_conversion_fails(monkeypatch):
@@ -260,3 +260,35 @@ def test_synth_edge_cancel_is_not_swallowed(monkeypatch, tmp_path):
     finally:
         timer.cancel()
         weather.reset_cancel()
+
+
+def test_edge_never_substitutes_voice_and_uses_cooldown(monkeypatch, tmp_path):
+    """Выбран только Дмитрий: Светлану не пробуем; после серии неудач — пауза."""
+    calls = []
+
+    class FailingCommunicate:
+        def __init__(self, text, voice):
+            calls.append(voice)
+
+        async def save(self, path):
+            raise RuntimeError("NoAudioReceived")
+
+    fake = types.ModuleType("edge_tts")
+    fake.Communicate = FailingCommunicate
+    monkeypatch.setitem(sys.modules, "edge_tts", fake)
+    monkeypatch.setattr(weather, "EDGE_VOICES", ["ru-RU-DmitryNeural"])
+    monkeypatch.setattr(weather, "EDGE_TRIES", 2)
+    monkeypatch.setattr(weather, "EDGE_MIN_INTERVAL_S", 0.0)
+    monkeypatch.setattr(weather, "EDGE_RETRY_BASE_S", 0.0)
+    monkeypatch.setattr(weather, "EDGE_FAIL_COOLDOWN_S", 60.0)
+    monkeypatch.setattr(weather, "PROGRESS_HOOK", lambda *_: None)
+    monkeypatch.setattr(weather, "LOG_HOOK", None)
+
+    assert weather.synth_edge(["Текст"], str(tmp_path / "voice.mp3")) is False
+    assert calls == ["ru-RU-DmitryNeural", "ru-RU-DmitryNeural"]
+    assert "ru-RU-SvetlanaNeural" not in calls
+
+    # Следующий запуск в пределах паузы не делает новых запросов.
+    assert weather.synth_edge(["Текст"], str(tmp_path / "voice.mp3")) is False
+    assert calls == ["ru-RU-DmitryNeural", "ru-RU-DmitryNeural"]
+    assert weather.LAST_VOICE is None

@@ -8,8 +8,9 @@ WeatherCast 73.76 — прогноз погоды для радиоэфира (�
 там и работает, никаких абсолютных путей и внешних конфигов.
 
 Правила проекта (см. docs/RULES.md):
-  • синтез речи, порядок выбора генератора:
-      1. Edge TTS (Microsoft) — приоритетный, его добиваем повторами;
+  • синтез речи, порядок выбора генератора задаёт интерфейс/конфиг:
+      1. Edge TTS (Microsoft) — приоритетный; выбранный голос, без скрытой
+         подмены другим голосом;
       2. gTTS (Google Translate) — резерв;
       3. Piper — офлайн-резерв.
     Если предыдущий недоступен — берётся следующий.
@@ -18,8 +19,9 @@ WeatherCast 73.76 — прогноз погоды для радиоэфира (�
 
 Аудио (см. docs/RULES.md):
   фон WEATHER_2023_IIII.wav (35 с) + голос с задержкой 4 с; громкость голоса
-  задаётся процентом синтезатора (100 % — исходная громкость движка),
-  результат — ПОГОДА.wav рядом со скриптом.
+  задаётся процентом синтезатора (100 % — целевой RMS первых 4 с сырого фона,
+  см. VOICE_TARGET_RMS_DBFS и VOICE_CALIBRATION_DB), результат — ПОГОДА.wav
+  рядом со скриптом.
 """
 
 import os
@@ -55,6 +57,18 @@ PROGRESS_HOOK = None
 # Результат последнего синтеза: какой движок сработал и какие были пропущены.
 # Заполняет synthesize(); читает интерфейс (weather_gui.py) для статуса «N/N».
 LAST_RESULT = {}
+
+# Фактически использованный голос последнего успешного синтеза (имя голоса
+# Edge, «gTTS» или имя модели Piper). Нужен для калибровки громкости и
+# диагностики: раньше в LAST_RESULT был только движок, и было не видно,
+# что вместо Дмитрия сработала Светлана.
+LAST_VOICE = None
+
+# Состояние очереди Edge TTS: время последнего запроса и момент, до которого
+# Edge не дёргаем после серии неудач. Нужно, чтобы не устраивать сервису
+# шквал запросов из повторов (см. synth_edge).
+_EDGE_LAST_REQUEST_AT = 0.0
+_EDGE_COOLDOWN_UNTIL = 0.0
 
 # Временные каталоги синтеза, созданные в этом процессе. run() убирает их
 # в finally, чтобы %TEMP% не рос на несколько мегабайт после каждого выпуска.
@@ -854,7 +868,7 @@ def build_text(data):
     t = cur.get("temperature_2m")
     if _is_number(t):
         if src:
-            lead = "По данным %s, " % src
+            lead = "По данным метеосервиса %s, " % src
             city = CITY[:1].lower() + CITY[1:]
         else:
             lead, city = "", CITY
@@ -964,7 +978,7 @@ def build_text(data):
     if src and not source_announced and out:
         first = out[0][1]
         first = first[:1].lower() + first[1:]
-        out[0] = (0, "По данным %s, в Ростове %s" % (src, first))
+        out[0] = (0, "По данным метеосервиса %s, в Ростове %s" % (src, first))
 
     return out
 
@@ -1041,15 +1055,22 @@ def _atempo(src, factor):
 # ПРАВКА4
 # ================================================================ синтез речи
 # 1) Edge TTS — основной. Пустой ответ (NoAudioReceived) случается непостоянно,
-#    поэтому на каждую фразу несколько попыток и перебор голосов.
-EDGE_TRIES = 6
-# Синтез Edge TTS — приоритетный путь: его добиваем повторами, а не сдаёмся
-# после первого сбоя. Но одна попытка не должна висеть вечно, иначе в окне
-# навсегда останется «попытка 1 из 6»; по таймауту переходим к следующей.
+#    поэтому на выбранный голос даём несколько попыток, но НЕ перебираем
+#    другие голоса: если заказчик выбрал Дмитрия, Светлану без спроса не
+#    подставляем. Не получилось — идём к следующему синтезатору по порядку.
+EDGE_TRIES = 3
+# Одна попытка не должна висеть вечно, иначе в окне надолго останется
+# «попытка 1 из 3»; по таймауту переходим к следующей.
 EDGE_TIMEOUT_S = 45
+# Очередь Edge: не чаще одного запроса в EDGE_MIN_INTERVAL_S; после серии
+# неудач — пауза EDGE_FAIL_COOLDOWN_S, чтобы не долбить сервис при следующих
+# запусках (заказчик жаловался на частые обращения).
+EDGE_MIN_INTERVAL_S = 3.0
+EDGE_RETRY_BASE_S = 3.0
+EDGE_FAIL_COOLDOWN_S = 180.0
 EDGE_VOICE_LABELS = {"ru-RU-DmitryNeural": "Дмитрий",
                      "ru-RU-SvetlanaNeural": "Светлана"}
-EDGE_VOICES = [VOICE, "ru-RU-SvetlanaNeural"]
+EDGE_VOICES = [VOICE]
 
 # Порядок и включённость синтезаторов задаёт интерфейс (weather_gui.py) или
 # конфиг. Пустой список = «все по умолчанию». Piper берёт модель отсюда,
@@ -1057,10 +1078,29 @@ EDGE_VOICES = [VOICE, "ru-RU-SvetlanaNeural"]
 SYNTH_CHAIN = ["Edge TTS", "gTTS", "Piper"]
 PIPER_MODEL = None
 
-# Громкость голоса задаётся в процентах от ИСХОДНОГО уровня движка:
-# 100 % — голос ровно такой, каким его отдал синтезатор (без скрытой поправки),
-# 50..200 — допустимый диапазон. У каждого синтезатора своя настройка, потому
-# что движки отдают разный уровень.
+# Громкость голоса задаётся в процентах от ЦЕЛЕВОГО уровня:
+# 100 % — активный RMS голоса равен первым 4 секундам СЫРОГО фона
+# (assets/WEATHER_2023_IIII.wav, RMS −8,71 dBFS); 50..200 — допустимый диапазон.
+# Движки отдают разный уровень, поэтому у каждого голоса свой базовый сдвиг
+# (VOICE_CALIBRATION_DB). Значения получены замером raw-выходов на стенде:
+# Edge Дмитрий −19,28, Светлана −19,95, gTTS −18,25, Piper Денис −17,41,
+# Дмитрий −17,44, Руслан −19,56, Ирина −18,39 dBFS (активный RMS).
+# При 200 % голос на 6 дБ громче цели; лимитер в миксе страхует пики.
+VOICE_TARGET_RMS_DBFS = -8.71
+VOICE_CALIBRATION_DB = {
+    "Edge TTS": {
+        "ru-RU-DmitryNeural": 10.57,
+        "ru-RU-SvetlanaNeural": 11.24,
+    },
+    "gTTS": {"": 9.54},
+    "Piper": {
+        "ru_RU-denis-medium.onnx": 8.70,
+        "ru_RU-dmitri-medium.onnx": 8.73,
+        "ru_RU-ruslan-medium.onnx": 10.85,
+        "ru_RU-irina-medium.onnx": 9.68,
+    },
+}
+DEFAULT_VOICE_CALIBRATION_DB = {"Edge TTS": 10.57, "gTTS": 9.54, "Piper": 8.70}
 VOLUME_MIN = 50
 VOLUME_MAX = 200
 DEFAULT_SYNTH_VOLUME = {"Edge TTS": 100, "gTTS": 100, "Piper": 100}
@@ -1111,52 +1151,87 @@ async def _cancelable_sleep(seconds):
         await asyncio.sleep(min(0.1, left))
 
 
+async def _edge_wait_turn():
+    """Очередь Edge: между запросами выдерживаем EDGE_MIN_INTERVAL_S.
+
+    Запросы и так идут последовательно (общий .synthesis.lock не даёт двум
+    запускам работать одновременно), но без паузы повторы уходили один за
+    другим. Теперь даже ручной повтор после неудачи ждёт своей очереди."""
+    global _EDGE_LAST_REQUEST_AT
+    now = time.monotonic()
+    wait = _EDGE_LAST_REQUEST_AT + EDGE_MIN_INTERVAL_S - now
+    if wait > 0:
+        await _cancelable_sleep(wait)
+    _EDGE_LAST_REQUEST_AT = time.monotonic()
+
+
 def synth_edge(sentences, mp3):
-    """Edge TTS: отправляем ВЕСЬ текст одной фразой — один запрос вместо N.
-    Паузы между предложениями расставляет сам Edge (естественные, короткие),
-    поэтому ручная склейка и подрезка тишины больше не нужны.
-    NoAudioReceived у Edge непостоянен — поэтому несколько попыток."""
+    """Edge TTS: весь текст одной фразой, только ВЫБРАННЫЙ голос.
+
+    Раньше после неудач Дмитрия код молча пробовал Светлану; это давало
+    женский голос вместо выбранного мужского и удваивало число запросов.
+    Теперь один голос, не более EDGE_TRIES попыток, пауза между запросами
+    и общий cooldown после серии неудач; дальше — следующий синтезатор по
+    порядку заказчика.
+    """
+    global LAST_VOICE, _EDGE_COOLDOWN_UNTIL
     try:
         import edge_tts
     except ImportError:
         return False
 
+    selected = (EDGE_VOICES or [VOICE])[0]
+    label = EDGE_VOICE_LABELS.get(selected, selected)
+    now = time.monotonic()
+    if now < _EDGE_COOLDOWN_UNTIL:
+        log("[edge-tts] пауза после неудач, ещё %.0f с — пропускаю Edge TTS"
+            % (_EDGE_COOLDOWN_UNTIL - now))
+        return False
+
     text = " ".join(sentences)
 
     async def run():
-        for v in dict.fromkeys(EDGE_VOICES):
-            label = EDGE_VOICE_LABELS.get(v, v)
-            for k in range(EDGE_TRIES):
-                _check_cancel()
-                progress("Edge TTS: %s, попытка %d из %d…"
-                         % (label, k + 1, EDGE_TRIES))
-                try:
-                    await asyncio.wait_for(
-                        _cancelable_await(
-                            edge_tts.Communicate(text, v).save(mp3)),
-                        timeout=EDGE_TIMEOUT_S)
-                    if os.path.getsize(mp3) > 0:
-                        log("[edge-tts] ок: голос %s, попытка %d, %.1f кБ"
-                            % (v, k + 1, os.path.getsize(mp3) / 1024.0))
-                        return True
-                except Cancelled:
-                    raise
-                except Exception as e:  # noqa
-                    log("[edge-tts] %s: %s" % (type(e).__name__, str(e)[:100]))
-                await _cancelable_sleep(1.5 * (k + 1))
+        for k in range(EDGE_TRIES):
+            _check_cancel()
+            progress("Edge TTS: %s, попытка %d из %d…"
+                     % (label, k + 1, EDGE_TRIES))
+            try:
+                await _edge_wait_turn()
+                await asyncio.wait_for(
+                    _cancelable_await(
+                        edge_tts.Communicate(text, selected).save(mp3)),
+                    timeout=EDGE_TIMEOUT_S)
+                if os.path.getsize(mp3) > 0:
+                    LAST_VOICE = selected
+                    log("[edge-tts] ок: голос %s, попытка %d, %.1f кБ"
+                        % (selected, k + 1, os.path.getsize(mp3) / 1024.0))
+                    return True
+                log("[edge-tts] пустой файл после попытки %d" % (k + 1))
+            except Cancelled:
+                raise
+            except Exception as e:  # noqa
+                log("[edge-tts] %s: %s" % (type(e).__name__, str(e)[:100]))
+            if k < EDGE_TRIES - 1:
+                await _cancelable_sleep(EDGE_RETRY_BASE_S * (k + 1))
         return False
 
     try:
-        return asyncio.run(run())
+        ok = asyncio.run(run())
     except Cancelled:
         raise
     except Exception as e:  # noqa
         log("[edge-tts] сбой: %s" % e)
-        return False
+        ok = False
+    if not ok:
+        _EDGE_COOLDOWN_UNTIL = time.monotonic() + EDGE_FAIL_COOLDOWN_S
+        log("[edge-tts] неудача всех %d попыток голосом %s; пауза %.0f с"
+            % (EDGE_TRIES, label, EDGE_FAIL_COOLDOWN_S))
+    return ok
 
 
 # 2) gTTS — сетевой, но без ключей.
 def synth_gtts(sentences, mp3):
+    global LAST_VOICE
     try:
         from gtts import gTTS
     except ImportError:
@@ -1164,7 +1239,10 @@ def synth_gtts(sentences, mp3):
     try:
         gTTS(text=" ".join(sentences), lang="ru", slow=False,
              timeout=GTTS_TIMEOUT_S).save(mp3)
-        return os.path.getsize(mp3) > 0
+        if os.path.getsize(mp3) > 0:
+            LAST_VOICE = "gTTS"
+            return True
+        return False
     except Exception as e:  # noqa
         log("[gTTS] %s" % e)
         return False
@@ -1195,6 +1273,7 @@ def resolve_piper_model(model):
 
 
 def synth_piper(sentences, wav):
+    global LAST_VOICE
     # Бинарник ищем как ffmpeg/ffprobe: сначала рядом с программой (в сборке
     # piper.exe лежит в _internal), потом в PATH. shutil.which на чистой
     # Windows PATH пуст — без _tool() резервный синтезатор не находился.
@@ -1216,11 +1295,22 @@ def synth_piper(sentences, wav):
     if not model:
         return False
     try:
+        # stderr не выбрасываем: при сбое Piper важно понять, это отсутствует
+        # DLL/голос, не хватает прав или упал ONNX. Раньше ошибка была тихой.
         p = subprocess.run([exe, "--model", model, "--output_file", wav],
                            input=" ".join(sentences).encode("utf-8"),
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                            timeout=PIPER_TIMEOUT_S, creationflags=NOWIN)
-        return p.returncode == 0 and os.path.getsize(wav) > 0
+        if p.returncode != 0:
+            err = (p.stderr or b"").decode("utf-8", "replace").strip()[-300:]
+            log("[piper] rc=%d: %s" % (p.returncode, err or "без вывода"))
+            return False
+        if not os.path.isfile(wav) or os.path.getsize(wav) <= 0:
+            log("[piper] пустой файл: %s" % wav)
+            return False
+        LAST_VOICE = os.path.basename(model)
+        log("[piper] ок: голос %s" % LAST_VOICE)
+        return True
     except Exception as e:  # noqa
         log("[piper] %s" % e)
         return False
@@ -1229,6 +1319,8 @@ def synth_piper(sentences, wav):
 def synthesize(sentences, chain=None):
     """Пробует генераторы в заданном порядке; возвращает путь к WAV с голосом.
     chain — список имён в порядке приоритета (None → SYNTH_CHAIN)."""
+    global LAST_VOICE
+    LAST_VOICE = None
     tmp = tempfile.mkdtemp(prefix="wtts_out_")
     _TMP_DIRS.append(tmp)
     wav = os.path.join(tmp, "voice.wav")
@@ -1269,15 +1361,18 @@ def synthesize(sentences, chain=None):
                 continue
             _check_cancel()
             progress("Голос получен: %s" % name)
-            log("[синтез] %s, фраз: %d" % (name, len(sentences)))
+            log("[синтез] %s, голос %s, фраз: %d"
+                % (name, LAST_VOICE or "—", len(sentences)))
             LAST_RESULT.clear()
-            LAST_RESULT.update({"used": name, "skipped": list(skipped),
+            LAST_RESULT.update({"used": name, "voice": LAST_VOICE,
+                                "skipped": list(skipped),
                                 "total": len(chain)})
             return wav
         skipped.append(name)
         progress("%s не сработал — пробую следующий…" % name)
     LAST_RESULT.clear()
-    LAST_RESULT.update({"used": None, "skipped": list(skipped), "total": len(chain)})
+    LAST_RESULT.update({"used": None, "voice": None,
+                        "skipped": list(skipped), "total": len(chain)})
     if not chain:
         raise RuntimeError("Ни один синтезатор не выбран")
     raise RuntimeError("Ни один синтезатор не сработал (%s)" % ", ".join(chain))
@@ -1299,13 +1394,18 @@ def fit(pri_sents, target, chain=None):
     progress("Голос готов, подгоняю длительность…")
     dur = duration(wav)
     if dur and dur > target:
-        words = sum(len(s.split()) for s in full)
-        sel = trim(pri_sents, target * (words / dur))
-        if len(sel) < len(full):
-            log("[подгонка] фраз %d → %d (было %.1f с)" % (len(full), len(sel), dur))
-            progress("Сокращаю текст и синтезирую заново…")
-            wav, dur = synthesize(sel, chain), None
-            dur = duration(wav)
+        # Небольшое превышение (до +15 %) укладываем ускорением, без второго
+        # запроса к синтезатору: это заметно снижает нагрузку на Edge/gTTS.
+        if dur <= target * 1.15:
+            log("[подгонка] голос %.1f с — уложимся ускорением (без второго синтеза)" % dur)
+        else:
+            words = sum(len(s.split()) for s in full)
+            sel = trim(pri_sents, target * (words / dur))
+            if len(sel) < len(full):
+                log("[подгонка] фраз %d → %d (было %.1f с)" % (len(full), len(sel), dur))
+                progress("Сокращаю текст и синтезирую заново…")
+                wav, dur = synthesize(sel, chain), None
+                dur = duration(wav)
     if dur and dur > target:
         atempo = min(dur / target, 1.15)          # не быстрее +15%
         _check_cancel()
@@ -1322,15 +1422,39 @@ def fit(pri_sents, target, chain=None):
     return wav
 
 
-def voice_gain(engine=None):
-    """Итоговая громкость голоса: процент движка от исходного уровня.
+def voice_calibration_db(engine, voice=None):
+    """Базовый сдвиг голоса к цели 100 % (RMS первых 4 с сырого фона).
 
-    100 % — голос не меняется (ровно как отдал синтезатор); 50..200 — допустимый
-    диапазон. engine — имя сработавшего синтезатора; без него берётся
-    LAST_RESULT. Неизвестный движок/отсутствующая настройка = 100 %."""
+    У Edge, gTTS и Piper разный исходный уровень, а у голосов Piper — ещё и
+    разный тембр/громкость. Таблица составлена по замерам; неизвестный голос
+    получает средний сдвиг движка, неизвестный движок — 0 дБ (как раньше)."""
+    table = VOICE_CALIBRATION_DB.get(engine)
+    if not table:
+        return 0.0
+    if voice:
+        name = os.path.basename(str(voice).replace("\\", "/"))
+        if name in table:
+            return table[name]
+        if str(voice) in table:
+            return table[str(voice)]
+    return DEFAULT_VOICE_CALIBRATION_DB.get(engine, 0.0)
+
+
+def voice_gain(engine=None, voice=None):
+    """Итоговый множитель громкости: процент 50..200 % × калибровка голоса.
+
+    100 % = целевая громкость (RMS первых 4 с сырого фона), а не «как отдал
+    движок»: движки отдают разный уровень, поэтому у каждого голоса свой
+    базовый сдвиг. engine/voice можно передать явно; без них берутся
+    LAST_RESULT (что реально сработало). Неизвестный движок = 100 % без
+    калибровки; отсутствующая настройка = 100 %."""
     if engine is None:
         engine = LAST_RESULT.get("used")
-    return clamp_volume(SYNTH_VOLUME.get(engine, 100)) / 100.0
+    if voice is None:
+        voice = LAST_RESULT.get("voice")
+    pct = clamp_volume(SYNTH_VOLUME.get(engine, 100))
+    cal_db = voice_calibration_db(engine, voice)
+    return (pct / 100.0) * (10.0 ** (cal_db / 20.0))
 
 
 def mix(voice_wav, out_file=None):
@@ -1345,15 +1469,18 @@ def mix(voice_wav, out_file=None):
     progress("Накладываю голос на фон…")
     log("[микс] фон=%s голос=%s → %s" % (BG_FILE, voice_wav, out_file))
     used = LAST_RESULT.get("used")
+    voice = LAST_RESULT.get("voice")
     pct = clamp_volume(SYNTH_VOLUME.get(used, 100))
-    log("[микс] громкость голоса: %s %d%% (×%.2f)"
-        % (used or "—", pct, voice_gain(used)))
+    log("[микс] громкость голоса: %s %s %d%% (×%.2f, калибровка %+.1f дБ)"
+        % (used or "—", voice or "", pct, voice_gain(used, voice),
+           voice_calibration_db(used, voice)))
     if not BG_FILE or not os.path.exists(BG_FILE):
         msg = "Фон не найден: %s" % (BG_FILE or "не задан")
         log("[микс] " + msg)
         raise RuntimeError(msg)
-    # alimiter — страховка от клиппинга: громкость можно поднять до 200 %,
-    # а лимитер подрежет только пики. Длительность не меняется.
+    # alimiter — страховка от клиппинга: базовые сдвиги голосов к цели и
+    # 200 % дают пики выше 0 dBFS, лимитер подрежет только пики. Длительность
+    # не меняется. При этом RMS готового файла может быть ниже цели 100 %.
     fc = ("[0:a]volume=%.2f[bg];"
           "[1:a]volume=%.2f,adelay=%d|%d[vo];"
           "[bg][vo]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
@@ -1518,7 +1645,9 @@ def apply_config(cfg):
             chain = []
     if voices.get("Edge TTS"):
         VOICE = voices["Edge TTS"]
-        EDGE_VOICES = [VOICE] + [v for v in EDGE_VOICES if v != VOICE]
+        # Только выбранный голос: скрытого перебора Светланы после Дмитрия
+        # больше нет (см. synth_edge).
+        EDGE_VOICES = [VOICE]
     if voices.get("Piper"):
         # Храним имя файла (портативно), а модулю отдаём разрешённый путь.
         PIPER_MODEL = resolve_piper_model(voices["Piper"]) or voices["Piper"]
@@ -1713,6 +1842,7 @@ def record_run(ok, path=None, err=None, slot=None, *, when=None, runstate=None):
         "size": os.path.getsize(path) if (path and os.path.exists(path)) else 0,
         "err": (err or "")[:200],
         "used": LAST_RESULT.get("used"),
+        "voice": LAST_RESULT.get("voice"),
         "skipped": list(LAST_RESULT.get("skipped") or []),
         "total": LAST_RESULT.get("total") or 0,
         "voice_dur": LAST_RESULT.get("voice_dur"),
@@ -1926,7 +2056,7 @@ def cli(argv=None):
         chain_cfg = SYNTH_CHAIN
     if args.voice:
         VOICE = args.voice
-        EDGE_VOICES = [VOICE] + [v for v in EDGE_VOICES if v != VOICE]
+        EDGE_VOICES = [VOICE]
     if args.piper_model:
         PIPER_MODEL = args.piper_model
     if args.out:

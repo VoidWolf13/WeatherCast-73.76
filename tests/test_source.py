@@ -21,7 +21,7 @@ def test_build_text_starts_with_real_source(source):
     }
     pri = weather.build_text(data)
     assert pri[0] == (
-        0, "По данным %s, в Ростове сейчас одиннадцать градусов." % source)
+        0, "По данным метеосервиса %s, в Ростове сейчас одиннадцать градусов." % source)
 
 
 def test_build_text_without_source_keeps_old_wording():

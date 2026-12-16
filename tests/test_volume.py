@@ -1,11 +1,16 @@
 # -*- coding: utf-8 -*-
 """Громкость голоса по синтезаторам.
 
-100 % — исходная громкость, которую отдаёт движок (без скрытых поправок),
-50–200 % — диапазон. Проверяем: дефолты, чтение конфига, множитель для
-сработавшего движка и страховочный лимитер в миксе.
+100 % — целевая громкость: активный RMS первых 4 с сырого фона (−8,71 dBFS).
+Движки и голоса калибруются базовым сдвигом; 50–200 % — диапазон.
+Проверяем: дефолты, чтение конфига, множитель с калибровкой, голос в
+результате синтеза и страховочный лимитер в миксе.
 """
+import array
+import math
+import os
 import types
+import wave
 
 import pytest
 
@@ -63,27 +68,41 @@ def test_apply_config_without_synth_resets_volumes():
     assert weather.SYNTH_VOLUME == weather.DEFAULT_SYNTH_VOLUME
 
 
-@pytest.mark.parametrize("used,expected", [
-    ("Edge TTS", 1.0),
-    ("gTTS", 0.8),
-    ("Piper", 1.4),
-    ("неизвестный", 1.0),
+@pytest.mark.parametrize("used,voice,percent,expected", [
+    ("Edge TTS", "ru-RU-DmitryNeural", 100, 3.3768),
+    ("Edge TTS", "ru-RU-SvetlanaNeural", 100, 3.6475),
+    ("gTTS", "gTTS", 80, 2.3994),
+    ("Piper", "ru_RU-denis-medium.onnx", 140, 3.8118),
+    ("Piper", "ru_RU-ruslan-medium.onnx", 100, 3.4874),
+    ("неизвестный", "", 100, 1.0),
 ])
-def test_voice_gain_uses_engine_volume(used, expected):
-    weather.SYNTH_VOLUME = {"Edge TTS": 100, "gTTS": 80, "Piper": 140}
-    assert weather.voice_gain(used) == pytest.approx(expected)
+def test_voice_gain_uses_engine_volume(used, voice, percent, expected):
+    weather.SYNTH_VOLUME = {used: percent}
+    assert weather.voice_gain(used, voice) == pytest.approx(expected, abs=0.001)
 
 
-def test_voice_gain_reads_last_result():
+def test_voice_gain_reads_last_result_and_voice():
     weather.SYNTH_VOLUME = {"Edge TTS": 150, "gTTS": 100, "Piper": 100}
     weather.LAST_RESULT["used"] = "Edge TTS"
-    assert weather.voice_gain() == pytest.approx(1.5)
+    weather.LAST_RESULT["voice"] = "ru-RU-DmitryNeural"
+    assert weather.voice_gain() == pytest.approx(5.07, abs=0.01)
+
+
+def test_voice_target_is_raw_background_first4():
+    assert weather.VOICE_TARGET_RMS_DBFS == -8.71
+    assert weather.voice_calibration_db("Edge TTS", "ru-RU-DmitryNeural") == 10.57
+    assert weather.voice_calibration_db("Piper", r"C:\x\voices\ru_RU-irina-medium.onnx") == 9.68
+    assert weather.voice_calibration_db("gTTS") == 9.54
+    # 200 % — это +6 дБ к цели, 50 % — −6 дБ; диапазон не расширяем.
+    assert weather.clamp_volume(200) == 200
+    assert weather.clamp_volume(300) == 200
+    assert weather.clamp_volume(49) == 50
 
 
 @pytest.mark.parametrize("used,percent,expected", [
-    ("Edge TTS", 150, "1.50"),
-    ("gTTS", 80, "0.80"),
-    ("Piper", 100, "1.00"),
+    ("Edge TTS", 150, "5.07"),
+    ("gTTS", 80, "2.40"),
+    ("Piper", 100, "2.72"),
 ])
 def test_mix_uses_engine_gain_and_limiter(monkeypatch, tmp_path, used, percent, expected):
     weather.SYNTH_VOLUME = {"Edge TTS": 100, "gTTS": 100, "Piper": 100}
@@ -148,3 +167,34 @@ def test_verify_output_rejects_missing_and_short(tmp_path):
     short.write_bytes(b"RIFF0000WAVE")
     with pytest.raises(RuntimeError, match="слишком мал"):
         weather.verify_output(str(short))
+
+
+def test_target_matches_raw_background_first4():
+    """Заявленная цель −8,71 dBFS — это реальный RMS первых 4 с сырого фона."""
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "assets", "WEATHER_2023_IIII.wav")
+    with wave.open(path, "rb") as w:
+        ch, sw, sr = w.getnchannels(), w.getsampwidth(), w.getframerate()
+        frames = w.readframes(sr * 4)
+    assert sw == 2 and ch == 2
+    data = array.array("h")
+    data.frombytes(frames)
+    # Как ffmpeg -ac 1: усредняем каналы, а не суммируем энергию обоих.
+    mono = [(data[i] + data[i + 1]) / 2.0 for i in range(0, len(data), 2)]
+    rms = math.sqrt(sum(v * v for v in mono) / len(mono)) / 32768.0
+    db = 20.0 * math.log10(rms)
+    assert db == pytest.approx(weather.VOICE_TARGET_RMS_DBFS, abs=0.05)
+
+
+@pytest.mark.parametrize("engine,voice,raw_dbfs", [
+    ("Edge TTS", "ru-RU-DmitryNeural", -19.28),
+    ("Edge TTS", "ru-RU-SvetlanaNeural", -19.95),
+    ("gTTS", "gTTS", -18.25),
+    ("Piper", "ru_RU-denis-medium.onnx", -17.41),
+    ("Piper", "ru_RU-dmitri-medium.onnx", -17.44),
+    ("Piper", "ru_RU-ruslan-medium.onnx", -19.56),
+    ("Piper", "ru_RU-irina-medium.onnx", -18.39),
+])
+def test_calibration_puts_each_voice_on_target(engine, voice, raw_dbfs):
+    assert raw_dbfs + weather.voice_calibration_db(engine, voice) == pytest.approx(
+        weather.VOICE_TARGET_RMS_DBFS, abs=0.02)

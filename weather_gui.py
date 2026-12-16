@@ -1661,7 +1661,8 @@ class Window(QWidget):
         ev = next((r.voice() for r in self.rows if r.name == "Edge TTS"), "")
         if ev:
             weather.VOICE = ev
-            weather.EDGE_VOICES = [ev] + [v for v in EDGE_VOICES if v != ev]
+            # Только выбранный голос; скрытого fallback на Светлану нет.
+            weather.EDGE_VOICES = [ev]
         pm = next((r.voice() for r in self.rows if r.name == "Piper"), "")
         weather.PIPER_MODEL = pm or None
         weather.SYNTH_VOLUME = {r.name: r.volume.value() for r in self.rows}
