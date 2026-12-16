@@ -30,6 +30,7 @@ import json
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -48,6 +49,20 @@ DEFAULT_API_URL = (
 )
 API_ENV = "WEATHERCAST_UPDATE_API"
 USER_AGENT = "WeatherCast-73.76-updater"
+
+
+def _ssl_context():
+    """Контекст HTTPS с собственным набором корневых сертификатов.
+
+    На Windows встроенный Python/PyInstaller не всегда видит корневой
+    сертификат цепочки GitHub (Sectigo/USERTrust), и проверка падает с
+    CERTIFICATE_VERIFY_FAILED. certifi лежит в helper-е и не зависит от
+    системного хранилища; если его нет — используем системный контекст."""
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:  # noqa
+        return ssl.create_default_context()
 ASSET_RE = re.compile(r"^WeatherCast-73\.76-(\d+\.\d+\.\d+)-win64\.zip$")
 VERSION_RE = re.compile(r"^[vV]?(\d+)\.(\d+)\.(\d+)$")
 
@@ -309,7 +324,8 @@ def _fetch_json(url, timeout=30):
         "Accept": "application/vnd.github+json",
     })
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with urllib.request.urlopen(req, timeout=timeout,
+                                    context=_ssl_context()) as r:
             raw = r.read()
         data = json.loads(raw.decode("utf-8"))
         return data
@@ -590,7 +606,8 @@ def download_and_stage(base, release, log=None, attempts=2):
                 % (version, (expected_size or 0) / 1024.0 / 1024.0))
             h = hashlib.sha256()
             total = 0
-            with urllib.request.urlopen(req, timeout=60) as r, \
+            with urllib.request.urlopen(req, timeout=60,
+                                        context=_ssl_context()) as r, \
                     open(zip_path, "wb") as fh:
                 while True:
                     chunk = r.read(1024 * 1024)

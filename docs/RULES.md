@@ -267,7 +267,7 @@ gh api repos/VoidWolf13/WeatherCast-73.76/releases/latest \
 
 Реализовано в 0.28.0 (`updater.py`, `WeatherCastUpdater.exe`, `applock.py`);
 0.28.0 — релиз от 16.12.2026, 0.29.0 — релиз от 16.12.2026,
-0.29.1 — релиз от 16.12.2026.
+0.29.1 — релиз от 16.12.2026, 0.29.2 — релиз от 16.12.2026.
 
 - Проверка: GitHub API `releases` (максимальная semver среди не-draft и
   не-prerelease), раз в 6 часов и вручную кнопкой «Проверить обновления». `latest` не

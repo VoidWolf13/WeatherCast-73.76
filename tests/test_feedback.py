@@ -102,6 +102,9 @@ def test_edge_reports_attempt_number(monkeypatch, tmp_path):
     mp3 = tmp_path / "voice.mp3"
     assert weather.synth_edge(["Текст"], str(mp3)) is True
     assert events == ["Edge TTS: Дмитрий, попытка 1 из 3…"]
+    # Голос должен попасть в модульный LAST_VOICE, иначе синтез запишет «—»
+    # и калибровка Edge возьмёт средний сдвиг вместо сдвига выбранного голоса.
+    assert weather.LAST_VOICE == "ru-RU-DmitryNeural"
 
 
 def test_synthesize_falls_back_when_conversion_fails(monkeypatch):

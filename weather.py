@@ -1213,6 +1213,7 @@ def synth_edge(sentences, mp3):
     text = " ".join(sentences)
 
     async def run():
+        global LAST_VOICE
         for k in range(EDGE_TRIES):
             _check_cancel()
             progress("Edge TTS: %s, попытка %d из %d…"

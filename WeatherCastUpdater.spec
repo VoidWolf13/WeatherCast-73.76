@@ -3,13 +3,17 @@
 # Его запускает GUI из временной копии; он ждёт завершения старого процесса,
 # меняет только программные файлы и перезапускает новую версию.
 
+from PyInstaller.utils.hooks import collect_data_files
+
 
 a = Analysis(
     ['updater.py'],
     pathex=[],
     binaries=[],
-    datas=[],
-    hiddenimports=['applock'],
+    # Корневые сертификаты для HTTPS GitHub: системного хранилища Windows
+    # может не хватать для цепочки Sectigo/USERTrust.
+    datas=collect_data_files('certifi'),
+    hiddenimports=['applock', 'certifi'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
